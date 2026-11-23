@@ -115,3 +115,11 @@ celerybeat.pid
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ===== 專題：資料與訓練產出 =====
+data/
+outputs/
+checkpoints/
+*.safetensors
+*.pt
+*.pth
