@@ -8,6 +8,7 @@
   fig5_confusion.png          三分類混淆矩陣（列正規化）：CNN 三種方法 ＋ VLM
   fig6_route2.png             路線 2（VLM）與路線 1（CNN）比較
   fig7_grpo_stability.png     CNN-GRPO 驗證集漏判率隨 epoch 變化：原設定 vs. 穩定化設定
+  fig8_cross_domain.png       跨域測試：HAM10000 vs. PAD-UFES-20（色彩恆常化，5 seeds；讀 outputs/pad_ufes/per_seed.csv）
 
 圖中文字使用英文，避免 WSL 缺少中文字型造成亂碼。
 用法（在專案根目錄 eldersimg/ 執行）：
@@ -249,6 +250,50 @@ def fig7():
     save(fig, "fig7_grpo_stability.png")
 
 
+def fig8():
+    import pandas as pd
+    f = OUT / "pad_ufes" / "per_seed.csv"
+    if not f.exists():
+        print("略過 fig8（找不到", f, "）")
+        return
+    df = pd.read_csv(f)
+    df = df[df["prep"] == "cc"]
+    # (方法代碼, 模型名稱, 規則)
+    methods = [("A", "Baseline A", "argmax"), ("dec", "Baseline A", "decision"),
+               ("B", "GRPO binary", "argmax"), ("D", "GRPO clinical", "argmax")]
+    panels = [("all", "miss", "Missed malignant, all (lower is better)"),
+              ("elderly", "miss", "Missed malignant, age >= 65 (lower is better)"),
+              ("all", "reward", "Mean clinical reward, all (higher is better)")]
+    datasets = [("HAM10000", "HAM10000\n(dermoscopy)"), ("PAD-UFES-20", "PAD-UFES-20\n(smartphone)")]
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
+    for ax, (subset, k, title) in zip(axes, panels):
+        x = np.arange(len(datasets))
+        w = 0.19
+        for i, (m, model, rule) in enumerate(methods):
+            mu, sd = [], []
+            for ds, _ in datasets:
+                v = df[(df["dataset"] == ds) & (df["model"] == model) & (df["rule"] == rule)
+                       & (df["subset"] == subset)][k].to_numpy()
+                mu.append(v.mean())
+                sd.append(v.std())
+            bars = ax.bar(x + (i - 1.5) * w, mu, w * 0.92, yerr=sd, color=C[m], label=LABEL[m],
+                          error_kw={"ecolor": MUTED, "elinewidth": 1, "capsize": 2})
+            for b, v, e in zip(bars, mu, sd):
+                y = v + e + 0.01 if v >= 0 else v - e - 0.01
+                ax.text(b.get_x() + b.get_width() / 2, y, f"{v:.2f}", ha="center",
+                        va="bottom" if v >= 0 else "top", fontsize=7.5, color=INK)
+        ax.set_xticks(x, [n for _, n in datasets])
+        ax.set_title(title, loc="left", color=INK)
+        if k == "reward":
+            ax.axhline(0, color=MUTED, linewidth=0.8)
+        ax.margins(y=0.15)
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", ncol=4, bbox_to_anchor=(0.5, -0.09), fontsize=9)
+    fig.suptitle("Cross-domain test without retraining: HAM10000 test (n = 1,502) vs. PAD-UFES-20 (n = 2,298); "
+                 "color constancy, 3-class metrics, 5 seeds, mean ± std", x=0.01, ha="left", color=INK)
+    save(fig, "fig8_cross_domain.png")
+
+
 if __name__ == "__main__":
-    for f in [fig1, fig2, fig3, fig4, fig5, fig6, fig7]:
+    for f in [fig1, fig2, fig3, fig4, fig5, fig6, fig7, fig8]:
         f()

@@ -1356,6 +1356,7 @@ done; done
 | `fig5_confusion.png` | 三分類混淆矩陣：CNN Baseline A、A＋期望代價決策、GRPO clinical（seed 1）、VLM SFT＋GRPO binary | 10、9.5 | 錯誤型態比較 |
 | `fig6_route2.png` | 路線 2（VLM，1 seed）vs. 路線 1（CNN，5 seeds） | 9.6 | 路線 2 失敗分析 |
 | `fig7_grpo_stability.png` | CNN-GRPO clinical 驗證集漏判率隨 epoch 變化（原設定 vs. 穩定化，帶狀為 seeds 的最小–最大） | 10.7 | GRPO 不穩定的證據 |
+| `fig8_cross_domain.png` | 跨域測試：HAM10000 測試集 vs. PAD-UFES-20（色彩恆常化，三分類指標，5 seeds）；漏判（整體、65 歲以上）與平均臨床獎勵，四種方法 | 10.10 | 跨域表現下降；期望代價決策在兩個資料集都降低漏判 |
 | `preprocess_examples_*.png` | 毛髮去除三組參數對照圖 | 8.5 | 前處理參數選擇 |
 
 ## 附錄：檔案變更紀錄
@@ -1423,3 +1424,6 @@ done; done
 | 2026-11-24 | `scripts/eval_pad.py` | 新增：PAD-UFES-20 跨域評估（不重新訓練；三分類指標；同時以相同定義重算 HAM10000 對照） |
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：10.10 PAD-UFES-20 資料與評估設計 |
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：10.10 PAD-UFES-20 結果、依診斷細分與討論；11.4 新增跨域問題；11.5 第 6 點改為跨域結果 |
+| 2026-11-24 | `scripts/make_figures.py` | 新增 fig8（跨域比較，讀 outputs/pad_ufes/per_seed.csv）；其他圖不變 |
+| 2026-11-24 | `docs/figures/fig8_cross_domain.png` | 新增 |
+| 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：第 12 節加入 fig8 |
