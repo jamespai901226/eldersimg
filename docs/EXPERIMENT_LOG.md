@@ -723,6 +723,8 @@ RL 部分約 2,100 張，每 epoch 約 32 步；epochs 由 5 增為 15（約 490
 
 搭配上表（三組參數的遮罩面積）即可說明「為何選 thr 15、面積 ≥ 80、最長邊 ≥ 50」。
 
+三張圖另複製一份至 `docs/figures/preprocess_examples_thr10_a0_l0.png`、`preprocess_examples_thr25_a80_l50.png`、`preprocess_examples_thr15_a80_l50.png`，隨 git 備份（`outputs/` 不進 git）。
+
 ### 8.6 全資料前處理結果（2026-11-24，`python scripts/preprocess.py --thr 15`）
 
 - 10,015 張，耗時 1.1 分鐘（8 workers）；參數記錄於 `outputs/preprocess/stats.json`：P_NORM 6、black-hat 17×17 十字、門檻 15、min_area 80、min_len 50、膨脹 3×3、Telea 半徑 3
@@ -840,3 +842,6 @@ RL 部分約 2,100 張，每 epoch 約 32 步；epochs 由 5 增為 15（約 490
 | 2026-11-24 | `outputs/preprocess/examples_thr25_a80_l50.png`、`examples_thr15_a80_l50.png` | 新增：兩組新參數的對照圖（在 Claude 端執行 `--examples_only` 產生） |
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：8.5 參數調整、三組參數比較與決定 |
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：8.5 新增「報告用圖」三張對照圖說明；8.6 全資料前處理統計；第 10 節消融總表（4 種前處理 × 4 種方法 × 3 seeds）與討論 |
+| 2026-11-24 | `.gitattributes` | 新增：`*.sh text eol=lf`，確保 shell 腳本維持 LF 換行（避免在 WSL 執行時出現 `$'\r'` 錯誤） |
+| 2026-11-24 | `docs/figures/preprocess_examples_*.png` | 新增：三張前處理參數對照圖的備份（自 `outputs/preprocess/` 複製），供報告使用並隨 git 備份 |
+| 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：8.5 註明對照圖備份位置 |

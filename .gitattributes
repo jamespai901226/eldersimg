@@ -1,0 +1,2 @@
+# .sh 腳本一律使用 LF 換行，避免在 WSL／Linux 執行時出現 $'\r': command not found
+*.sh text eol=lf
