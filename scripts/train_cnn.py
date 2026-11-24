@@ -53,10 +53,13 @@ MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 
 # ---------------- 資料 ----------------
-def load_cache(df_all):
+def load_cache(df_all, tag=""):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    npy = CACHE_DIR / f"ham10000_{CACHE_SIZE}.npy"
-    ids_csv = CACHE_DIR / f"ham10000_{CACHE_SIZE}_ids.csv"
+    suffix = f"_{tag}" if tag else ""
+    npy = CACHE_DIR / f"ham10000_{CACHE_SIZE}{suffix}.npy"
+    ids_csv = CACHE_DIR / f"ham10000_{CACHE_SIZE}{suffix}_ids.csv"
+    if tag and not (npy.exists() and ids_csv.exists()):
+        raise FileNotFoundError(f"找不到前處理快取 {npy}，請先執行 python scripts/preprocess.py")
     if npy.exists() and ids_csv.exists():
         print(f"讀取快取 {npy}")
         arr = np.load(npy)
@@ -171,6 +174,9 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="outputs/baseline_a")
+    ap.add_argument("--train_csv", default="train.csv", help="data/splits/ 底下的訓練檔名")
+    ap.add_argument("--ckpt", default="baseline_a_best.pt", help="checkpoints/ 底下的權重檔名")
+    ap.add_argument("--cache_tag", default="", help="前處理快取：空白=原始、cc、hair、both")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -183,10 +189,12 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = ROOT / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
-    ckpt_path = ckpt_dir / "baseline_a_best.pt"
+    ckpt_path = ckpt_dir / args.ckpt
 
-    dfs = {s: pd.read_csv(SPLIT_DIR / f"{s}.csv") for s in ["train", "val", "test"]}
-    arr, index = load_cache(pd.concat(dfs.values(), ignore_index=True))
+    dfs = {s: pd.read_csv(SPLIT_DIR / f"{s}.csv") for s in ["val", "test"]}
+    dfs["train"] = pd.read_csv(SPLIT_DIR / args.train_csv)
+    print(f"訓練資料：{args.train_csv}（{len(dfs['train'])} 張）")
+    arr, index = load_cache(pd.concat(dfs.values(), ignore_index=True), args.cache_tag)
 
     loaders = {
         "train": DataLoader(HamDataset(dfs["train"], arr, index, train_tf), batch_size=args.bs,

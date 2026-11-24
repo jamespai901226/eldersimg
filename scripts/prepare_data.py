@@ -8,6 +8,7 @@ HAM10000 資料切分
 用法（在專案根目錄 eldersimg/ 執行）：
     python scripts/prepare_data.py
 """
+import argparse
 from pathlib import Path
 
 import pandas as pd
@@ -33,6 +34,11 @@ DX_ORDER = list(DX_INFO.keys())  # 類別編號固定順序
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rl_frac", type=float, default=0.0,
+                    help="大於 0 時，另把 train 依病灶切成 train_sl.csv（監督式）與 train_rl.csv（GRPO），此為 RL 部分比例")
+    args = ap.parse_args()
+
     df = pd.read_csv(META_PATH)
     df["path"] = "data/HAM10000/images/" + df["image_id"] + ".jpg"
     df["dx_en"] = df["dx"].map(lambda d: DX_INFO[d][0])
@@ -76,6 +82,21 @@ def main():
     print("\n=== 各集合 × 三分類 ===")
     print(pd.crosstab(df["group"], df["split"])[["train", "val", "test"]].to_string())
     print(f"\n已輸出到 {OUT_DIR}")
+
+    # ---- 選用：train 再切成監督式（SL）與 GRPO（RL）兩部分，同樣依病灶、依類別分層 ----
+    if args.rl_frac > 0:
+        sl_l, rl_l = train_test_split(
+            train_l, test_size=args.rl_frac, stratify=train_l["dx"], random_state=SEED)
+        tr = df[df["split"] == "train"]
+        sl_ids, rl_ids = set(sl_l["lesion_id"]), set(rl_l["lesion_id"])
+        assert not (sl_ids & rl_ids)
+        tr[tr["lesion_id"].isin(sl_ids)][cols].to_csv(OUT_DIR / "train_sl.csv", index=False)
+        tr[tr["lesion_id"].isin(rl_ids)][cols].to_csv(OUT_DIR / "train_rl.csv", index=False)
+        print(f"\n=== train 再切分（RL 比例 {args.rl_frac}）===")
+        sub = tr.assign(part=tr["lesion_id"].map(lambda l: "train_sl" if l in sl_ids else "train_rl"))
+        print(pd.crosstab(sub["dx"], sub["part"])[["train_sl", "train_rl"]].reindex(DX_ORDER).to_string())
+        print(sub.groupby("part")["lesion_id"].nunique().to_string())
+        print(sub["part"].value_counts().to_string())
 
 
 if __name__ == "__main__":
