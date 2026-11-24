@@ -135,6 +135,8 @@
 | 6:45–7:30 | 12 | 負面結果與原因：GRPO 不穩、過度自信；VLM 未達標 | fig7（或 fig6） |
 | 7:30–8:00 | 13 | 結論、限制、未來工作 | — |
 
+**現場展示（可選，約 1 分鐘）：** 用 `python scripts/demo_app.py` 在第 9 頁（懲罰旋鈕）或結論前展示：選一張高齡黑色素瘤範例 → 拖動漏判懲罰滑桿看決策如何改變（事先挑一張會改變的範例） → Grad-CAM。建議預錄螢幕影片當備案，避免現場環境出問題。
+
 備用頁（問答時用）：fig4（seed 變異）、fig5（混淆矩陣）、fig6（VLM）、fig10（HAM Grad-CAM）、bootstrap 完整表。
 
 ---
@@ -202,6 +204,7 @@ VLM 路線（路線 2）：vlm_zeroshot.py → train_grpo.py（直接 GRPO，失
 | `penalty_sweep.py` | 敏感度分析 | 只改代價矩陣一格；獎勵一律用原矩陣算，讓不同設定可比較 |
 | `pad_finetune.py` | 領域調適 | `StratifiedGroupKFold` 依病人切分（assert 檢查不重疊）；分類層改 6 類時沿用 HAM 對應權重列，SCC 以 BCC 列初始化 |
 | `gradcam.py` | 可解釋性 | 自行實作 Grad-CAM：對最後特徵圖取梯度平均當權重；影像挑選不看模型結果 |
+| `demo_app.py` | 互動展示（Gradio） | 5 個分頁：影像分析（前處理、5 seeds 集成、溫度校正、漏判懲罰滑桿、三分類建議卡、Grad-CAM）、VLM 推理、懲罰操作點、圖表、關於；只讀權重；VLM 以 adapter 切換三種版本（§13） |
 | `make_figures.py` | 圖表 | 只讀 outputs/；固定順序配色（色盲驗證）；圖內英文 |
 | `vlm_zeroshot.py`、`train_sft.py`、`train_grpo.py`、`eval_vlm.py`、`run_route2.sh` | 路線 2（VLM） | 自行實作 GRPO 迴圈（不用 TRL）：G 個回答、格式＋類別＋臨床獎勵、k3 KL、參考模型 = 關閉 LoRA 的原模型（省顯存）；SFT 後先合併 LoRA 再加新的 LoRA 做 GRPO |
 

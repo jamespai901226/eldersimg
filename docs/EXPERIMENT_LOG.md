@@ -1700,6 +1700,59 @@ BCTS 擬合出的類別偏移（Baseline A）中，**nv 的偏移最大且為正
 | `fig11_gradcam_pad.png` | Grad-CAM：PAD-UFES-20 測試集 6 類各 1 張；HAM 直接預測 vs. HAM→PAD 微調 vs. 只用 PAD 訓練 | 10.14 | 跨域時模型看哪裡、調適後的變化 |
 | `preprocess_examples_*.png` | 毛髮去除三組參數對照圖 | 8.5 | 前處理參數選擇 |
 
+## 13. 互動展示介面（`scripts/demo_app.py`，2026-11-24）
+
+**目的：** 口頭報告與口試時現場展示整套流程；只讀取已訓練的權重與 `outputs/`，不修改任何檔案。
+
+**安裝與啟動（Ubuntu 分頁）：**
+
+```bash
+uv pip install gradio
+python scripts/demo_app.py            # 瀏覽器開 http://127.0.0.1:7860
+python scripts/demo_app.py --no_vlm   # 不載入 VLM 分頁，啟動更快
+```
+
+**分頁與功能：**
+
+| 分頁 | 功能 | 對應章節 |
+|---|---|---|
+| ① 影像分析 | 上傳影像或選測試集範例（顯示真實診斷）；選影像類型（皮膚鏡 → HAM10000 色彩恆常化 Baseline A；手機照片 → PAD 只用 PAD 訓練的模型）；5 seeds 機率平均；溫度校正開關（T 取自 `outputs/calibration`、`outputs/pad_finetune`）；**漏判懲罰滑桿**（−1～−12，即時更新）；三分類建議卡（惡性紅／癌前橙／良性綠，附建議）；argmax 與期望代價決策對照；Grad-CAM（5 個模型熱圖平均，目標為決策類別）；期望獎勵表；年齡 ≥ 65 時顯示高齡提醒；前處理四聯圖（原始、色彩恆常化、毛髮遮罩、毛髮去除） | §8、§10.11、§10.12、§10.13、§10.14 |
+| ② VLM 推理 | Qwen2.5-VL-3B：SFT／SFT＋GRPO binary／SFT＋GRPO clinical，或三種一起比較；顯示 `<think>` 與 `<answer>`；第一次使用才載入（SFT LoRA 合併後，兩個 GRPO LoRA 以 adapter 切換，只占一份模型的顯存）；頁面註明 VLM 的限制 | §9 |
+| ③ 漏判懲罰與操作點 | 選 raw／T／BCTS，表格列出各懲罰值在 HAM 整體、HAM 65 歲以上、PAD 整體的漏判與過度轉診（讀 `outputs/penalty_sweep/summary.json`）；附 fig9 | §10.12 |
+| ④ 實驗結果圖表 | fig1–fig11 與毛髮參數圖的圖庫 | §12 |
+| ⑤ 關於 | 方法摘要、代價矩陣、主要結果、免責聲明 | — |
+
+**設計說明：**
+- 推論流程與實驗一致：原始解析度做色彩恆常化 → 縮到 256 → eval 轉換（224）；上傳的大圖先把長邊縮到 900 像素以加快毛髮去除。
+- 毛髮去除只用於前處理展示（實驗中去毛髮沒有幫助，模型輸入只用色彩恆常化）。
+- 只綁定 127.0.0.1（本機）；`--share` 才會產生公開連結（預設關閉）。
+- 頁首與每次結果都標示「研究用途，非醫療診斷」。
+
+**測試紀錄：**
+
+| 日期 | 版本 | 問題 | 原因 | 處理 |
+|---|---|---|---|---|
+| 11/24 | Gradio 6.32.0（`uv pip install gradio` 安裝，另裝 fastapi、uvicorn 等 18 個相依套件） | 介面正常啟動，但選範例後影像沒有載入、終端機沒有錯誤訊息 | Gradio 5 起，下拉選單未指定 `value` 時**自動選第一個選項**；看似已選，其實沒有觸發選取事件 | 範例選單設 `value=None`、改用 `.input` 事件；新增「載入範例並分析」按鈕（載入後直接分析）；VLM 分頁同樣修正 |
+| 11/24 | 同上 | 年齡欄空白時顯示 0；期望獎勵表未分析時欄名為 1、2、3 | Gradio 6 的 Number 與 Dataframe 預設顯示 | 年齡 0 視為未填；表格預設給正確欄名 |
+
+其餘功能（分析、VLM、懲罰表、圖庫）待修正後測試。
+
+**精選範例影像（`docs/demo_examples/`，2026-11-24）：** 14 張，全部取自測試集，複製到 docs 方便上傳與放進簡報（約 9 MB，隨 git 備份；授權見該資料夾 README）。`demo_app.py` 讀取 `examples.csv`，排在範例選單最前面。
+
+| 編號 | 影像 | 真實 | 年齡 | 用途（依 5 seeds 平均、未校正機率挑選） |
+|---|---|---|---|---|
+| H1 | ISIC_0034089 | mel | 70 | ⭐ argmax 判 bkl（p = 0.48），期望代價決策（−2）判回 mel |
+| H2 | ISIC_0032845 | mel | 70 | ⭐ 滑桿：−2 仍判 nv，−5 判 mel |
+| H3 | ISIC_0033679 | mel | 85 | 模型極限：−8 仍判 df（p = 0.98） |
+| H4 | ISIC_0025732 | mel | 85 | 正確，p = 0.98 |
+| H5 | ISIC_0030446 | bcc | 80 | 正確，p = 0.98；有毛髮 |
+| H6 | ISIC_0031381 | akiec | 80 | 正確，p = 0.93（癌前） |
+| H7 | ISIC_0034259 | bkl | 75 | −5 時被判 mel（過度轉診的代價） |
+| H8 | ISIC_0032393 | nv | 70 | 正確，p = 0.99；有毛髮 |
+| P1–P6 | PAD 測試集 | BCC、BCC、SCC、ACK、SEK、NEV | 82、79、85、69、81、44 | 每類隨機抽樣（rng 1，優先 65 歲以上；NEV 測試集無高齡），未事先確認預測；P4 照片上有筆跡圈 |
+
+挑選方式：讀 `outputs/v2_cc/A_s{1..5}/test_predictions.csv` 平均機率，依情境篩選（如「真實惡性、argmax 判良性、決策判惡性」），每組以固定亂數種子抽樣。demo 預設開啟溫度校正，展示前應實際確認 H1、H2 的效果。
+
 ## 附錄：檔案變更紀錄
 
 | 日期 | 檔案 | 內容 |
@@ -1786,3 +1839,11 @@ BCTS 擬合出的類別偏移（Baseline A）中，**nv 的偏移最大且為正
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：10.14 Grad-CAM 結果與觀察；11.4 新增一列 |
 | 2026-11-24 | `docs/REPORT_OUTLINE.md` | 新增：報告大綱（主要結論與證據、已修正說法、書面報告章節、8 分鐘口頭報告架構、圖表選用、程式架構與重現順序） |
 | 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：第 0 節時程（實驗提前完成） |
+| 2026-11-24 | `scripts/demo_app.py` | 新增：Gradio 互動展示介面（5 個分頁：影像分析、VLM 推理、漏判懲罰、圖表、關於） |
+| 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 新增：第 13 節互動展示介面 |
+| 2026-11-24 | `docs/REPORT_OUTLINE.md` | 更新：程式表加入 demo_app.py；口頭報告加入現場展示建議 |
+| 2026-11-24 | `scripts/demo_app.py` | 修正 Gradio 6 相容：範例選單 value=None 與 .input 事件、新增「載入範例並分析」按鈕、年齡 0 視為未填、期望獎勵表預設欄名 |
+| 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節測試紀錄 |
+| 2026-11-24 | `docs/demo_examples/`（14 張影像、examples.csv、README.md） | 新增：demo 精選範例（測試集） |
+| 2026-11-24 | `scripts/demo_app.py` | 範例選單加入精選範例（讀 docs/demo_examples/examples.csv） |
+| 2026-11-24 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節精選範例 |
