@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from PIL import Image
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -40,6 +40,7 @@ from vlm_zeroshot import LETTERS, PROMPT, parse  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT_W, CLASS_W = 0.5, 1.0
 LORA_TARGET = r"^(?!.*visual).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+CC = {"on": False}  # --cc 時在 main() 中設為 True：影像先做 Shades of Gray 色彩恆常化
 
 
 # ---------------- 獎勵 ----------------
@@ -58,7 +59,11 @@ def reward_fn(text, dx, mode):
 
 # ---------------- 工具 ----------------
 def load_img(path, size):
-    return Image.open(ROOT / path).convert("RGB").resize((size, size), Image.BICUBIC)
+    img = Image.open(ROOT / path).convert("RGB")
+    if CC["on"]:
+        from preprocess import shades_of_gray
+        img = Image.fromarray(shades_of_gray(np.asarray(img)))
+    return img.resize((size, size), Image.BICUBIC)
 
 
 @torch.no_grad()
@@ -154,7 +159,12 @@ def main():
     ap.add_argument("--eval_per_class", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--name", default=None)
+    ap.add_argument("--train_csv", default="train.csv", help="data/splits/ 底下的 GRPO 訓練檔名")
+    ap.add_argument("--adapter", default=None,
+                    help="SFT 的 LoRA 權重；會先合併進基底模型，再加一組新的 LoRA 做 GRPO（參考模型 = SFT 模型）")
+    ap.add_argument("--cc", action="store_true", help="色彩恆常化")
     args = ap.parse_args()
+    CC["on"] = args.cc
     name = args.name or f"{args.reward}_{args.steps}"
 
     random.seed(args.seed)
@@ -172,7 +182,8 @@ def main():
     sample_f = open(out_dir / "samples.jsonl", "a", encoding="utf-8")
 
     # 資料
-    train = pd.read_csv(ROOT / "data" / "splits" / "train.csv")
+    train = pd.read_csv(ROOT / "data" / "splits" / args.train_csv)
+    print(f"GRPO 訓練資料：{args.train_csv}（{len(train)} 張），色彩恆常化：{args.cc}")
     by_dx = {dx: g.reset_index(drop=True) for dx, g in train.groupby("dx")}
     val = pd.read_csv(ROOT / "data" / "splits" / "val.csv")
     val_sub = pd.concat([g.sample(min(len(g), args.eval_per_class), random_state=0)
@@ -184,6 +195,9 @@ def main():
     processor.tokenizer.padding_side = "left"
     model = AutoModelForImageTextToText.from_pretrained(
         args.model, dtype=torch.bfloat16, device_map=device, attn_implementation="sdpa")
+    if args.adapter:
+        print(f"合併 SFT LoRA：{args.adapter}（之後關閉 GRPO LoRA 即為 SFT 模型，作為 KL 參考）")
+        model = PeftModel.from_pretrained(model, str(ROOT / args.adapter)).merge_and_unload()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
     model = get_peft_model(model, LoraConfig(
