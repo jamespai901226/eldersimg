@@ -9,6 +9,7 @@
   fig6_route2.png             路線 2（VLM）與路線 1（CNN）比較
   fig7_grpo_stability.png     CNN-GRPO 驗證集漏判率隨 epoch 變化：原設定 vs. 穩定化設定
   fig8_cross_domain.png       跨域測試：HAM10000 vs. PAD-UFES-20（色彩恆常化，5 seeds；讀 outputs/pad_ufes/per_seed.csv）
+  fig9_penalty_sweep.png      漏判懲罰敏感度：漏判 vs. 過度轉診曲線（raw／T／BCTS；讀 outputs/penalty_sweep/per_seed.csv）
 
 圖中文字使用英文，避免 WSL 缺少中文字型造成亂碼。
 用法（在專案根目錄 eldersimg/ 執行）：
@@ -294,6 +295,41 @@ def fig8():
     save(fig, "fig8_cross_domain.png")
 
 
+def fig9():
+    import pandas as pd
+    f = OUT / "penalty_sweep" / "per_seed.csv"
+    if not f.exists():
+        print("略過 fig9（找不到", f, "）")
+        return
+    df = pd.read_csv(f)
+    df = df[df["prep"] == "cc"]
+    calibs = [("raw", "Uncalibrated", C["A"]), ("T", "Temperature scaling", C["dec"]), ("BCTS", "BCTS", C["B"])]
+    panels = [("HAM10000", "all", "HAM10000, all (n = 1,502)"), ("HAM10000", "elderly", "HAM10000, age >= 65 (n = 400)"),
+              ("PAD-UFES-20", "all", "PAD-UFES-20, all (n = 2,298)")]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
+    for ax, (ds, subset, title) in zip(axes, panels):
+        d = df[(df["dataset"] == ds) & (df["subset"] == subset)]
+        for calib, lab, col in calibs:
+            g = d[d["calib"] == calib].groupby("penalty")[["over", "miss"]].mean().sort_index(ascending=False)
+            ax.plot(g["over"], g["miss"], "-o", color=col, lw=2, ms=6, mec="white", mew=1.2, label=lab)
+            for pen, r in g.iterrows():
+                if calib != "raw":  # raw 與 T 曲線幾乎重疊，只標 T 與 BCTS 避免文字重疊
+                    dy = 4 if calib == "T" else -11
+                    ax.annotate(f"{pen:g}", (r["over"], r["miss"]), xytext=(5, dy), textcoords="offset points",
+                                fontsize=7.5, color=col, fontweight="bold" if pen == -2 else "normal")
+                if pen == -2:
+                    ax.plot(r["over"], r["miss"], "o", ms=11, mfc="none", mec=INK, mew=1.2)
+        ax.set_xlabel("Benign referred as malignant (over-referral)")
+        ax.set_ylabel("Malignant missed as benign")
+        ax.set_title(title, loc="left", color=INK)
+        ax.grid(True, axis="both")
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.08), fontsize=9)
+    fig.suptitle("Sensitivity to the missed-cancer penalty (labels = penalty, shown for T and BCTS; circled = current -2). "
+                 "Baseline A, color constancy, expected-cost decision, 5 seeds mean", x=0.01, ha="left", color=INK)
+    save(fig, "fig9_penalty_sweep.png")
+
+
 if __name__ == "__main__":
-    for f in [fig1, fig2, fig3, fig4, fig5, fig6, fig7, fig8]:
+    for f in [fig1, fig2, fig3, fig4, fig5, fig6, fig7, fig8, fig9]:
         f()
