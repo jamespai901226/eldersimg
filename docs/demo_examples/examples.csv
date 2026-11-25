@@ -1,6 +1,6 @@
 code,file,source_id,type,dx,age,note
 H1,H1_mel_70y_ISIC_0034089.jpg,ISIC_0034089,皮膚鏡,mel,70,⭐ 一般分類判良性角化，期望代價決策（−2）救回黑色素瘤
-H2,H2_mel_70y_ISIC_0032845.jpg,ISIC_0032845,皮膚鏡,mel,70,⭐ 滑桿：−2 仍判痣，−5 判對
+H2,H2_mel_70y_ISIC_0032845.jpg,ISIC_0032845,皮膚鏡,mel,70,⭐ 滑桿：未校正時 −2 仍判痣、−5 判對（溫度校正後 −2 即判對）
 H3,H3_mel_85y_ISIC_0033679.jpg,ISIC_0033679,皮膚鏡,mel,85,模型極限：−8 仍漏判（判成皮膚纖維瘤）
 H4,H4_mel_85y_ISIC_0025732.jpg,ISIC_0025732,皮膚鏡,mel,85,判對，高信心
 H5,H5_bcc_80y_ISIC_0030446.jpg,ISIC_0030446,皮膚鏡,bcc,80,判對，高信心；有毛髮，可展示去毛髮

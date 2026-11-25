@@ -3,7 +3,8 @@
 
 分頁：
   ① 影像分析：上傳或選範例 → 前處理（色彩恆常化、毛髮去除遮罩）→ CNN 5 seeds 集成 → 溫度校正 →
-     argmax vs. 期望代價決策（漏判懲罰可調）→ 三分類建議卡 → Grad-CAM 熱圖 → 期望獎勵表
+     argmax vs. 期望代價決策（漏判懲罰可調）→ 三分類建議卡 → 文字判斷理由（explain.py：模型判斷、ABCD、
+     Grad-CAM 病灶內比例、決策說明、一致性提醒）→ Grad-CAM 熱圖 → 病灶輪廓與 ABCD 表 → 期望獎勵表
      影像類型：皮膚鏡（HAM10000 模型）／手機照片（PAD-UFES-20 調適模型）
   ② VLM 推理（路線 2）：Qwen2.5-VL-3B SFT／SFT＋GRPO binary／SFT＋GRPO clinical，顯示 <think> 與 <answer>；
      第一次使用時才載入（約 7–8 GB 顯存）
@@ -32,6 +33,8 @@ import torch.nn.functional as F
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cv2  # noqa: E402
+import explain as ex  # noqa: E402
 import preprocess as pp  # noqa: E402
 from pad_finetune import PAD6, matrix6  # noqa: E402
 from penalty_sweep import matrix as matrix7  # noqa: E402
@@ -139,21 +142,11 @@ def analyze(img, kind_label, penalty, calibrated, age):
     if not S["models"]:
         raise gr.Error("找不到模型權重（checkpoints/）")
     img = limit_size(np.asarray(Image.fromarray(img).convert("RGB")))
-    cc = pp.shades_of_gray(img)
-    hair, mask = pp.remove_hair(img)
-    x256 = to256(cc)
     cls, R = S["classes"], S["matrix"](penalty)
-
-    probs = []
-    for m, T in S["models"]:
-        logit, _ = forward_cam(m, x256, None)
-        probs.append(torch.softmax(logit / (T if calibrated else 1.0), 0).numpy())
-    p = np.mean(probs, 0)
-    exp_r = p @ R
-    k_arg, k_dec = int(p.argmax()), int(exp_r.argmax())
-    cams = [forward_cam(m, x256, k_dec)[1] for m, _ in S["models"]]
-    cam = np.mean(cams, 0)
-    cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+    # 模型判斷、Grad-CAM、ABCD（explain.py，§10.16）
+    r = ex.analyze_case(img, S["models"], cls, S["groups"], R, calibrated)
+    p, exp_r, k_arg, k_dec, cam = r["p"], r["exp_r"], r["k_arg"], r["k_dec"], r["cam224"]
+    reason, items, k = ex.build_explanation(r, penalty, kind, calibrated, age)
 
     g_dec = S["groups"][cls[k_dec]]
     color, bg, gname, advice = CARD[g_dec]
@@ -176,11 +169,23 @@ def analyze(img, kind_label, penalty, calibrated, age):
     table = pd.DataFrame({"類別": [ZH[c] for c in cls], "三分類": [GROUP_ZH[S["groups"][c]] for c in cls],
                           "機率": np.round(p, 3), "期望獎勵 p·R": np.round(exp_r, 3)}
                          ).sort_values("期望獎勵 p·R", ascending=False)
+    # 病灶輪廓與 ABCD 表
+    seg = r["x_abcd"].copy()
+    if r["mask"] is not None:
+        cnts, _ = cv2.findContours(r["mask"], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(seg, cnts, -1, (0, 255, 255), 2)
+    if items:
+        abcd_df = pd.DataFrame({"特徵": [o["name"] for o in items], "數值": [o["value"] for o in items],
+                                "偏高": ["是" if o["high"] else "否" for o in items], "判讀": [o["zh"] for o in items]})
+    else:
+        abcd_df = pd.DataFrame({"說明": ["手機照片或分割失敗：不提供 ABCD 特徵（§10.16）"]})
+    hair, mask = pp.remove_hair(img)
+    cc = pp.shades_of_gray(img)
     hair_vis = img.copy()
     hair_vis[mask > 0] = [0, 255, 255]
     note = (f"毛髮遮罩占 {100 * (mask > 0).mean():.1f}% 的像素（青色）。模型輸入只使用色彩恆常化"
-            "（實驗中去毛髮沒有幫助，§10.8）。")
-    return (card, label, overlay(x256, cam), table, img, cc, hair_vis, hair, note)
+            "（實驗中去毛髮沒有幫助，§10.8）；ABCD 分析使用去毛髮＋色彩恆常化後的影像。")
+    return (card, reason, label, overlay(r["x256"], cam), seg, abcd_df, table, img, cc, hair_vis, hair, note)
 
 
 # ---------------- 分頁 ② VLM ----------------
@@ -243,10 +248,10 @@ def vlm_run(img, choice, progress=gr.Progress()):
         g = GROUP_OF.get(dx) if dx else None
         color = CARD[g][0] if g else "#5b6168"
         head = f"{ZH[dx]}（{GROUP_ZH[g]}）" if dx else "無法解析答案"
-        blocks.append(f"""<div style="border:1px solid #d0d7de;border-left:6px solid {color};border-radius:8px;padding:12px 16px;margin-bottom:10px;color:#1f2328">
-<div style="font-weight:700">{VLM_NAMES[v]}</div>
-<div style="margin:4px 0;color:{color};font-size:1.1em"><b>{head}</b>　<span style="font-size:0.8em;color:#5b6168">格式{'正確' if strict else '不完整'}</span></div>
-<pre style="white-space:pre-wrap;background:#f6f8fa;padding:8px;border-radius:6px;margin:6px 0 0">{html.escape(resp)}</pre></div>""")
+        blocks.append(f"""<div style="border:1px solid #d0d7de;border-left:6px solid {color};border-radius:8px;padding:12px 16px;margin-bottom:10px;background:#ffffff;color:#1f2328">
+<div style="font-weight:700;color:#1f2328">{VLM_NAMES[v]}</div>
+<div style="margin:4px 0;color:{color};font-size:1.1em"><b style="color:{color}">{head}</b>　<span style="font-size:0.8em;color:#5b6168">格式{'正確' if strict else '不完整'}</span></div>
+<pre style="white-space:pre-wrap;background:#f6f8fa;color:#1f2328;padding:8px;border-radius:6px;margin:6px 0 0;font-size:0.95em">{html.escape(resp)}</pre></div>""")
     return "".join(blocks)
 
 
@@ -363,9 +368,14 @@ def build(no_vlm):
                     btn = gr.Button("🔍 分析", variant="primary")
                 with gr.Column(scale=2):
                     card = gr.HTML()
+                    reason = gr.Markdown()
                     with gr.Row():
                         probs = gr.Label(num_top_classes=7, label="各類別機率（5 seeds 平均）")
                         cam = gr.Image(label="Grad-CAM：模型注意區域（決策類別）", height=300)
+                    with gr.Row():
+                        seg_img = gr.Image(label="病灶分割（青色輪廓；ABCD 依此計算）", height=260)
+                        abcd_tbl = gr.Dataframe(value=pd.DataFrame(columns=["特徵", "數值", "偏高", "判讀"]),
+                                                label="ABCD 影像特徵（與驗證集良性病灶比較）", interactive=False)
                     table = gr.Dataframe(value=pd.DataFrame(columns=["類別", "三分類", "機率", "期望獎勵 p·R"]),
                                          label="期望代價決策：選期望獎勵最高的類別", interactive=False)
             gr.Markdown("### 影像前處理")
@@ -382,7 +392,7 @@ def build(no_vlm):
                 path, k, dx = EX[name]
                 return np.asarray(Image.open(path).convert("RGB")), k, f"**真實診斷：** {ZH[dx]}（{GROUP_ZH[GROUP6.get(dx, GROUP_OF.get(dx))]}）"
 
-            outs = [card, probs, cam, table, im_o, im_cc, im_m, im_h, hair_note]
+            outs = [card, reason, probs, cam, seg_img, abcd_tbl, table, im_o, im_cc, im_m, im_h, hair_note]
             ins = [img, kind, penalty, calibrated, age]
             # Gradio 6：下拉選單選取時才觸發；按鈕可重新載入同一個範例並直接分析
             ex_dd.input(pick, ex_dd, [img, kind, truth])

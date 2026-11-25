@@ -17,7 +17,7 @@ ABCD 影像特徵：病灶分割 → 不對稱度、邊界不規則度、顏色�
 驗證：HAM10000 驗證集＋測試集、PAD-UFES-20 全部影像；以驗證集良性病灶第 75 百分位數為「偏高」門檻（不碰測試集）；
       測試集 AUC（惡性 vs 良性、mel vs nv）、整體與 65 歲以上；分割成功率
 選用 --cam：計算 Grad-CAM（色彩恆常化 Baseline A，5 seeds 平均熱圖，目標 = 預測類別）落在病灶內的比例（需 GPU）
-一致性：ABCD 可疑（偏高特徵數 ≥ 2）與模型判斷（5 seeds 平均機率的期望代價決策）是否一致，比較各組的惡性比例
+一致性：ABCD 可疑（偏高特徵數 ≥ 2）與模型判斷（5 seeds 平均機率的期望代價決策；惡性 vs 良性，判為癌前者不列入）是否一致，比較各組的惡性比例
 輸出：outputs/abcd/（features_ham.csv、features_pad.csv、thresholds.json、validation.md／json、cam_in_lesion.csv）、
       docs/figures/fig12_abcd_validation.png、fig13_abcd_segmentation.png
 用法：python scripts/abcd_features.py [--cam] [--workers 8]
@@ -322,16 +322,16 @@ def main():
         te = ham[(ham["split"] == "test") & (ham["seg_ok"] == 1)].merge(pm, on="image_id")
         te["k"] = suspicious_count(te, thr)
         te["abcd_susp"] = (te["k"] >= 2).astype(int)
-        te["model_mal"] = te["pred_dec"].map(lambda i: GROUP[DX_ORDER[i]] == 0).astype(int)
-        lines += ["", "## 一致性：ABCD 可疑（偏高特徵數 ≥ 2）× 模型判斷（期望代價決策）", "",
+        te["model_grp"] = te["pred_dec"].map(lambda i: GROUP[DX_ORDER[i]])  # 0 惡性、1 癌前、2 良性
+        lines += ["", "## 一致性：ABCD 可疑（偏高特徵數 ≥ 2）× 模型判斷（期望代價決策；判為癌前者不列入）", "",
                   "| 子集 | 模型判斷 | ABCD | 影像數 | 真實惡性比例 | 占全部真實惡性 |", "|---|---|---|---|---|---|"]
         res["consistency"] = {}
         for sub, m in [("整體", np.ones(len(te), bool)), ("65 歲以上", te["elderly"].to_numpy() == 1)]:
             t = te[m]
             n_mal = (t["group"] == 0).sum()
-            for mm, mz in [(1, "惡性"), (0, "非惡性")]:
+            for mm, mz in [(0, "惡性"), (2, "良性")]:
                 for aa, az in [(1, "可疑"), (0, "不可疑")]:
-                    g = t[(t["model_mal"] == mm) & (t["abcd_susp"] == aa)]
+                    g = t[(t["model_grp"] == mm) & (t["abcd_susp"] == aa)]
                     r = float((g["group"] == 0).mean()) if len(g) else float("nan")
                     share = float((g["group"] == 0).sum() / max(n_mal, 1))
                     res["consistency"][f"{sub}|model_{mz}|abcd_{az}"] = {"n": int(len(g)), "mal_rate": r, "mal_share": share}
@@ -340,7 +340,7 @@ def main():
         lines += ["", f"（一致性分析略過：{e}）"]
 
     # ---- 選用：Grad-CAM 落在病灶內的比例 ----
-    if args.cam:
+    if args.cam or (OUT / "cam_in_lesion.csv").exists():
         lines += cam_in_lesion(ham[ham["split"] == "test"], res)
 
     (OUT / "validation.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -350,6 +350,9 @@ def main():
 
 
 def cam_in_lesion(te, res):
+    if (OUT / "cam_in_lesion.csv").exists():  # 已算過則直接讀取
+        d = pd.read_csv(OUT / "cam_in_lesion.csv")
+        return _cam_summary(d, res)
     import torch
     import torch.nn.functional as F
     from train_cnn import eval_tf
@@ -387,6 +390,10 @@ def cam_in_lesion(te, res):
                      "area_frac": float(mask.mean() / 255), "correct": int(DX_ORDER[pred] == r.dx)})
     d = pd.DataFrame(rows)
     d.to_csv(OUT / "cam_in_lesion.csv", index=False)
+    return _cam_summary(d, res)
+
+
+def _cam_summary(d, res):
     res["cam"] = {"mean_in": float(d["cam_in"].mean()), "mean_area": float(d["area_frac"].mean()),
                   "in_correct": float(d.loc[d["correct"] == 1, "cam_in"].mean()),
                   "in_wrong": float(d.loc[d["correct"] == 0, "cam_in"].mean())}
