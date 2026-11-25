@@ -13,6 +13,7 @@
 獎勵（--reward）：
   binary   : 答對 1，答錯 0                          → 消融 B
   clinical : 答對 1 + 臨床代價矩陣（三分類）          → 消融 D（本研究方法）
+  barata   : Barata et al. 2023 專家獎勵表（7 類，見 barata_table.py；2026-11-25 新增）
 
 測試集評估方式與 Baseline A 完全相同（greedy＝argmax），使用最後一個 epoch 的模型。
 
@@ -48,6 +49,9 @@ def reward_matrix(mode):
     """R[真實類別, 預測類別]，7x7"""
     K = len(DX_ORDER)
     R = np.eye(K)
+    if mode == "barata":
+        from barata_table import barata
+        return torch.tensor(barata(), dtype=torch.float32)
     if mode == "clinical":
         g = [GROUPS.index(GROUP_OF[d]) for d in DX_ORDER]
         R = R + CLINICAL_REWARD[np.ix_(g, g)]
@@ -62,7 +66,7 @@ def build_model():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--reward", choices=["binary", "clinical"], required=True)
+    ap.add_argument("--reward", choices=["binary", "clinical", "barata"], required=True)
     ap.add_argument("--init", default="checkpoints/baseline_a_best.pt")
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--bs", type=int, default=64)
