@@ -153,16 +153,17 @@ def analyze(img, kind_label, penalty, calibrated, age):
     changed = "（決策改變了 argmax 的結果）" if k_arg != k_dec else ""
     elderly = ""
     if age and age >= 65:  # Gradio 6 的空白年齡會顯示為 0，視為未填
-        elderly = ("<p style='margin:6px 0 0'>👵 <b>65 歲以上：</b>HAM10000 中高齡族群的惡性比例約為整體的 2.2 倍，"
+        elderly = ("<p style='margin:6px 0 0;color:#1f2328 !important'>👵 <b style='color:#1f2328 !important'>65 歲以上：</b>HAM10000 中高齡族群的惡性比例約為整體的 2.2 倍，"
                    "可考慮把漏判懲罰調到 −5 左右（見「漏判懲罰與操作點」分頁）。</p>")
     p_mal = sum(p[i] for i, c in enumerate(cls) if S["groups"][c] == "malignant")
+    ink = "color:#1f2328 !important"  # 深色主題會覆蓋子元素文字顏色，逐一指定
     card = f"""
-<div style="border-left:8px solid {color};background:{bg};padding:14px 18px;border-radius:8px;color:#1f2328">
-  <div style="font-size:1.35em;font-weight:700;color:{color}">{gname}</div>
-  <div style="font-size:1.1em;margin-top:4px">期望代價決策：<b>{ZH[cls[k_dec]]}</b> {changed}</div>
-  <div style="margin-top:4px">一般分類（argmax）：{ZH[cls[k_arg]]}（機率 {p[k_arg]:.2f}）｜惡性總機率 {p_mal:.2f}</div>
-  <p style="margin:8px 0 0">{advice}</p>{elderly}
-  <p style="margin:8px 0 0;font-size:0.85em;color:#5b6168">模型：{S['name']}；{len(S['models'])} 個 seed 平均；
+<div style="border-left:8px solid {color};background:{bg};padding:14px 18px;border-radius:8px;{ink}">
+  <div style="font-size:1.35em;font-weight:700;color:{color} !important">{gname}</div>
+  <div style="font-size:1.1em;margin-top:4px;{ink}">期望代價決策：<b style="{ink}">{ZH[cls[k_dec]]}</b> <span style="{ink}">{changed}</span></div>
+  <div style="margin-top:4px;{ink}">一般分類（argmax）：{ZH[cls[k_arg]]}（機率 {p[k_arg]:.2f}）｜惡性總機率 {p_mal:.2f}</div>
+  <p style="margin:8px 0 0;{ink}">{advice}</p>{elderly}
+  <p style="margin:8px 0 0;font-size:0.85em;color:#5b6168 !important">模型：{S['name']}；{len(S['models'])} 個 seed 平均；
   {'溫度校正' if calibrated else '未校正'}；漏判懲罰 {penalty}。研究用途，非醫療診斷。</p>
 </div>"""
     label = {ZH[c]: float(v) for c, v in zip(cls, p)}
