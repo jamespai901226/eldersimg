@@ -12,8 +12,12 @@
 - LoRA 只套在語言模型層（與 train_grpo.py 相同），視覺編碼器凍結
 - 權重存到 checkpoints/vlm/<name>/
 
+- --target_csv（B，§10.17）：改用每張影像各自的推理文字當目標（data/reason/reason_targets.csv 的 target 欄位），
+  只保留有推理文字的影像；不加此選項時行為與原本相同
+
 用法（在專案根目錄 eldersimg/ 執行）：
     python scripts/train_sft.py --train_csv train_sl.csv --cc --name sft_cc
+    python scripts/train_sft.py --train_csv train_sl.csv --cc --target_csv data/reason/reason_targets.csv --name sft_reason
 """
 import argparse
 import json
@@ -63,6 +67,7 @@ def main():
     ap.add_argument("--cc", action="store_true", help="色彩恆常化")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--name", default="sft")
+    ap.add_argument("--target_csv", default=None, help="自訂目標文字（image_id, target）；B 的推理文字")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -76,6 +81,11 @@ def main():
     (out_dir / "config.json").write_text(json.dumps(vars(args), indent=2), encoding="utf-8")
 
     df = pd.read_csv(ROOT / "data" / "splits" / args.train_csv)
+    if args.target_csv:
+        tg = pd.read_csv(ROOT / args.target_csv)[["image_id", "target"]]
+        n0 = len(df)
+        df = df.merge(tg, on="image_id", how="inner")
+        print(f"使用自訂目標文字 {args.target_csv}：{len(df)}/{n0} 張有目標")
     data = pd.concat([g.sample(min(len(g), args.per_class), random_state=args.seed)
                       for _, g in df.groupby("dx")], ignore_index=True)
     print(f"SFT 資料（{args.train_csv}）：{len(data)} 張", data["dx"].value_counts().to_dict())
@@ -106,7 +116,7 @@ def main():
         optim.zero_grad(set_to_none=True)
         for _, r in order.iterrows():
             img = load_img(r["path"], args.img_size, args.cc)
-            full_msg = user_msg + [{"role": "assistant", "content": [{"type": "text", "text": target_text(r["dx"])}]}]
+            full_msg = user_msg + [{"role": "assistant", "content": [{"type": "text", "text": r["target"] if args.target_csv else target_text(r["dx"])}]}]
             full_text = processor.apply_chat_template(full_msg, tokenize=False, add_generation_prompt=False)
             P = processor(text=[prompt_text], images=[img], return_tensors="pt")["input_ids"].shape[1]
             inputs = processor(text=[full_text], images=[img], return_tensors="pt").to(device)

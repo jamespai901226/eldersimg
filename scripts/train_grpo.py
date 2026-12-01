@@ -14,10 +14,16 @@ GRPO 訓練（自行實作，LoRA）：Qwen2.5-VL-3B 皮膚鏡 7 類診斷
   binary   : 格式 0.5 + 類別答對 1                          → Baseline B
   clinical : 格式 0.5 + 類別答對 1 + 臨床代價矩陣（三分類）  → 本研究方法
              無法解析答案時，臨床項給該真實類別的最低分（視同漏判）
+  barata_reason（B，§10.17）：格式 0.5 ＋ Barata 專家表 / 5（−1～+1）＋ reason_w × 理由正確度
+             理由正確度 = <think> 中 5 項 ABCD 特徵的描述等級與該影像實際算出的等級相符的比例（0～1，
+             沒提到的項目算錯）；特徵等級來自 data/reason/reason_targets.csv（make_reason_data.py）
+             無法解析答案時，診斷項給該真實類別的最低分
 
 用法（在專案根目錄 eldersimg/ 執行）：
     python scripts/train_grpo.py --reward binary   --steps 200 --name pilot_binary
     python scripts/train_grpo.py --reward clinical --steps 200 --name pilot_clinical
+    python scripts/train_grpo.py --reward barata_reason --adapter checkpoints/vlm/sft_reason \
+        --train_csv train_rl.csv --cc --steps 300 --name r2_reason
 """
 import argparse
 import json
@@ -40,13 +46,31 @@ from vlm_zeroshot import LETTERS, PROMPT, parse  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT_W, CLASS_W = 0.5, 1.0
 LORA_TARGET = r"^(?!.*visual).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
-CC = {"on": False}  # --cc 時在 main() 中設為 True：影像先做 Shades of Gray 色彩恆常化
+CC = {"on": False}
+REASON = {"w": 1.0, "R": None}  # barata_reason 用：理由權重、Barata 矩陣（main() 中設定）
+LV_PREFIX = "lv_"
+
+
+def reason_score(text, lv):
+    """lv：{key: 0/1} 實際等級 → (相符比例, 提到的項目數)"""
+    import abcd_text as T
+    said = T.parse_levels(text)
+    hit = sum(1 for k in T.REASON_KEYS if said[k] is not None and said[k] == lv[k])
+    mentioned = sum(1 for k in T.REASON_KEYS if said[k] is not None)
+    return hit / len(T.REASON_KEYS), mentioned  # --cc 時在 main() 中設為 True：影像先做 Shades of Gray 色彩恆常化
 
 
 # ---------------- 獎勵 ----------------
-def reward_fn(text, dx, mode):
+def reward_fn(text, dx, mode, lv=None):
     letter, strict = parse(text)
     pred = DX_ORDER[LETTERS.index(letter)] if letter else None
+    if mode == "barata_reason":
+        R, i = REASON["R"], DX_ORDER.index(dx)
+        diag = R[i].min() if pred is None else R[i, DX_ORDER.index(pred)]
+        r = (FORMAT_W if strict else 0.0) + float(diag) / 5.0
+        if lv is not None:
+            r += REASON["w"] * reason_score(text, lv)[0]
+        return float(r), pred, strict
     r = (FORMAT_W if strict else 0.0) + (CLASS_W if pred == dx else 0.0)
     if mode == "clinical":
         gt = GROUPS.index(GROUP_OF[dx])
@@ -120,8 +144,13 @@ def evaluate(model, processor, chat_text, df, args, device):
         for (_, r), t in zip(rows.iterrows(), texts):
             rb, pred, strict = reward_fn(t, r["dx"], "binary")
             rc, _, _ = reward_fn(t, r["dx"], "clinical")
-            recs.append({"dx": r["dx"], "label": int(r["label"]), "pred": pred, "format_ok": strict,
-                         "r_binary": rb, "r_clinical": rc, "text": t})
+            rec = {"dx": r["dx"], "label": int(r["label"]), "pred": pred, "format_ok": strict,
+                   "r_binary": rb, "r_clinical": rc, "text": t}
+            if f"{LV_PREFIX}asym" in r.index and pd.notna(r[f"{LV_PREFIX}asym"]):
+                import abcd_text as T
+                rec["reason_acc"], rec["reason_mentioned"] = reason_score(
+                    t, {k: int(r[LV_PREFIX + k]) for k in T.REASON_KEYS})
+            recs.append(rec)
     e = pd.DataFrame(recs)
     y_pred = e["pred"].fillna("nv").map(DX_ORDER.index).to_numpy()
     m = compute_metrics(e["label"].to_numpy(), y_pred)
@@ -137,6 +166,8 @@ def evaluate(model, processor, chat_text, df, args, device):
         "mean_r_binary": float(e["r_binary"].mean()),
         "mean_r_clinical": float(e["r_clinical"].mean()),
         "sensitivity": m["sensitivity"],
+        "reason_acc": float(e["reason_acc"].mean()) if "reason_acc" in e else None,
+        "reason_mentioned": float(e["reason_mentioned"].mean()) if "reason_mentioned" in e else None,
         "example": recs[0]["text"],
     }
 
@@ -145,7 +176,7 @@ def evaluate(model, processor, chat_text, df, args, device):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen2.5-VL-3B-Instruct")
-    ap.add_argument("--reward", choices=["binary", "clinical"], required=True)
+    ap.add_argument("--reward", choices=["binary", "clinical", "barata_reason"], required=True)
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--batch", type=int, default=2, help="每步影像數 B")
     ap.add_argument("--G", type=int, default=4, help="每張影像取樣回答數")
@@ -163,8 +194,14 @@ def main():
     ap.add_argument("--adapter", default=None,
                     help="SFT 的 LoRA 權重；會先合併進基底模型，再加一組新的 LoRA 做 GRPO（參考模型 = SFT 模型）")
     ap.add_argument("--cc", action="store_true", help="色彩恆常化")
+    ap.add_argument("--reason_w", type=float, default=1.0, help="barata_reason：理由正確度的權重")
+    ap.add_argument("--reason_csv", default="data/reason/reason_targets.csv")
+    ap.add_argument("--reason_eval_csv", default="data/reason/reason_levels_eval.csv")
     args = ap.parse_args()
     CC["on"] = args.cc
+    if args.reward == "barata_reason":
+        from barata_table import barata
+        REASON["R"], REASON["w"] = barata(), args.reason_w
     name = args.name or f"{args.reward}_{args.steps}"
 
     random.seed(args.seed)
@@ -183,11 +220,23 @@ def main():
 
     # 資料
     train = pd.read_csv(ROOT / "data" / "splits" / args.train_csv)
+    lv_cols = None
+    if args.reward == "barata_reason":
+        import abcd_text as T
+        lv_cols = [LV_PREFIX + k for k in T.REASON_KEYS]
+        lv = pd.read_csv(ROOT / args.reason_csv)[["image_id"] + lv_cols]
+        n0 = len(train)
+        train = train.merge(lv, on="image_id", how="inner")
+        print(f"有 ABCD 特徵等級的訓練影像：{len(train)}/{n0}，理由權重 {args.reason_w}")
     print(f"GRPO 訓練資料：{args.train_csv}（{len(train)} 張），色彩恆常化：{args.cc}")
     by_dx = {dx: g.reset_index(drop=True) for dx, g in train.groupby("dx")}
     val = pd.read_csv(ROOT / "data" / "splits" / "val.csv")
     val_sub = pd.concat([g.sample(min(len(g), args.eval_per_class), random_state=0)
                          for _, g in val.groupby("dx")], ignore_index=True)
+    if (ROOT / args.reason_eval_csv).exists():
+        import abcd_text as T
+        lv_e = pd.read_csv(ROOT / args.reason_eval_csv)[["image_id"] + [LV_PREFIX + k for k in T.REASON_KEYS]]
+        val_sub = val_sub.merge(lv_e, on="image_id", how="left")
     print(f"驗證子集 {len(val_sub)} 張")
 
     # 模型
@@ -221,7 +270,10 @@ def main():
         eval_f.flush()
         print(f"[EVAL step {step}] bal_acc {ev['balanced_accuracy']:.3f} | 格式 {ev['format_ok_rate']:.2f} | "
               f"惡性敏感度 {ev['malignant_sensitivity']:.3f} | 漏判成良性 {ev['malignant_missed_as_benign']:.3f} | "
-              f"臨床獎勵 {ev['mean_clinical_reward_matrix']:.3f} | 預測 {ev['pred_distribution']}")
+              f"臨床獎勵 {ev['mean_clinical_reward_matrix']:.3f} | "
+              + (f"理由正確度 {ev['reason_acc']:.3f}（提到 {ev['reason_mentioned']:.1f}/5 項）| "
+                 if ev.get("reason_acc") is not None else "")
+              + f"預測 {ev['pred_distribution']}")
         return ev
 
     run_eval(0)
@@ -230,7 +282,7 @@ def main():
         ts = time.time()
         torch.cuda.reset_peak_memory_stats()
         optim.zero_grad(set_to_none=True)
-        stats = {"r": [], "fmt": [], "acc": [], "len": [], "kl": [], "loss": 0.0, "skipped": 0}
+        stats = {"r": [], "fmt": [], "acc": [], "len": [], "kl": [], "loss": 0.0, "skipped": 0, "reason": []}
         for b in range(args.batch):
             dx = random.choice(DX_ORDER)
             row = by_dx[dx].iloc[random.randrange(len(by_dx[dx]))]
@@ -242,7 +294,10 @@ def main():
             comp = generate(model, inputs, args.max_new_tokens, sample=True, temperature=args.temperature)
             mask = completion_mask(comp, eos_ids)
             texts = processor.batch_decode(comp, skip_special_tokens=True)
-            res = [reward_fn(t, dx, args.reward) for t in texts]
+            row_lv = {c[len(LV_PREFIX):]: int(row[c]) for c in lv_cols} if lv_cols else None
+            res = [reward_fn(t, dx, args.reward, row_lv) for t in texts]
+            if row_lv is not None:
+                stats["reason"] += [reason_score(t, row_lv)[0] for t in texts]
             r = torch.tensor([x[0] for x in res], device=device)
             stats["r"] += r.tolist()
             stats["fmt"] += [float(x[2]) for x in res]
@@ -285,6 +340,7 @@ def main():
             "kl": float(np.mean(stats["kl"])) if stats["kl"] else None,
             "loss": stats["loss"],
             "skipped_groups": stats["skipped"],
+            "reason_acc": float(np.mean(stats["reason"])) if stats["reason"] else None,
             "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
             "sec": round(time.time() - ts, 1),
         }
@@ -293,7 +349,9 @@ def main():
         if step % 5 == 0 or step == 1:
             kl_s = f"{rec['kl']:.4f}" if rec["kl"] is not None else "-"
             print(f"step {step:4d} | reward {rec['reward_mean']:+.3f} | 格式 {rec['format_rate']:.2f} | "
-                  f"取樣答對 {rec['sample_acc']:.2f} | 長度 {rec['completion_len']:.0f} | KL {kl_s} | "
+                  f"取樣答對 {rec['sample_acc']:.2f} | "
+                  + (f"理由 {rec['reason_acc']:.2f} | " if rec["reason_acc"] is not None else "")
+                  + f"長度 {rec['completion_len']:.0f} | KL {kl_s} | "
                   f"略過 {rec['skipped_groups']}/{args.batch} | VRAM {rec['peak_vram_gb']}GB | "
                   f"{rec['sec']}s/步 | 累計 {(time.time() - t0) / 60:.1f} 分")
 

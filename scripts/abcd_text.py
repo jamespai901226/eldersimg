@@ -61,3 +61,50 @@ def english_description(items):
     d = {o["key"]: o["en"] for o in items}
     return (f"The lesion is {d['asym']} with {d['border']}. It shows {d['color_std']}, with {d['special_color']}, "
             f"and is {d['diameter']}.")
+
+
+# ---------------- B：VLM 推理文字（§10.17）----------------
+REASON_KEYS = [it[0] for it in ITEMS]
+DX_EN = {"mel": "melanoma", "bcc": "basal cell carcinoma",
+         "akiec": "actinic keratosis / intraepithelial carcinoma", "nv": "melanocytic nevus",
+         "bkl": "benign keratosis", "df": "dermatofibroma", "vasc": "vascular lesion"}
+DX_GROUP = {"mel": "malignant", "bcc": "malignant", "akiec": "precancer",
+            "nv": "benign", "bkl": "benign", "df": "benign", "vasc": "benign"}
+
+
+def levels(items):
+    """describe() 的輸出 → {key: 1（偏高）/0（一般）}"""
+    return {o["key"]: int(o["high"]) for o in items}
+
+
+def reason_text(items, k, dx):
+    """產生 SFT 目標的 <think> 內容（英文）。特徵與診斷不一致時，用 Although… 的寫法，不硬湊理由。"""
+    desc = english_description(items)
+    grp = DX_GROUP[dx]
+    if grp == "malignant":
+        mid = ("These features suggest a malignant lesion." if k >= SUSPICIOUS_K else
+               "Although these features are not strongly suspicious, the overall pattern raises concern.")
+    elif grp == "precancer":
+        mid = ("These features suggest a lesion that needs attention." if k >= SUSPICIOUS_K else
+               "These features are not strongly suspicious.")
+    else:
+        mid = ("Although some features are atypical, they are not decisive." if k >= SUSPICIOUS_K else
+               "These features are reassuring.")
+    return f"{desc} {mid} Overall, the findings are most consistent with {DX_EN[dx]}."
+
+
+def parse_levels(text):
+    """從模型回答（<think> 內）解析 5 項特徵等級：{key: 1/0/None}；None = 沒有提到。
+    先比對「一般」的片語（special_color 的偏高片語是一般片語的子字串）。"""
+    import re
+    m = re.search(r"<think>(.*?)</think>", text, re.S)
+    t = (m.group(1) if m else text).lower()
+    out = {}
+    for key, _, _, _, (hi, lo) in ITEMS:
+        if lo.lower() in t:
+            out[key] = 0
+        elif hi.lower() in t:
+            out[key] = 1
+        else:
+            out[key] = None
+    return out
