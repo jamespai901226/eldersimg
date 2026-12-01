@@ -2004,6 +2004,7 @@ BCTS 擬合出的類別偏移（Baseline A）中，**nv 的偏移最大且為正
 | 11/24 | `train_grpo.py` | Qwen2.5-VL 逐 token 欄位未隨回答延長 → `IndexError`（585 vs. 385） | 6.6b |
 | 11/24 | `eval_vlm.py` | 測試子集無惡性病例時指標為 None → 印出時 `TypeError` | 9.4 |
 | 11/25 | `eval_reasoning.py` | `round()` 用在 numpy bool 上 → `TypeError`（試跑時發現，已改為直接 `int()`） | 10.17 |
+| 12/02 | `demo_app.py` | Gradio 影像元件預設以 WebP（有損）傳遞影像，ABCD 顏色變異度改變（H1：6.54 → 6.20，跨過門檻）→ 輸入元件改 `format="png"` | 13 |
 | 11/25 | `make_reason_data.py`（本機 Linux 環境試跑） | 背景執行會在指令結束時被終止 → 改為分批前景計算（每批約 20–75 秒），結果相同 | 10.17 |
 
 ### 11.4 實驗失敗、方法問題與判斷修正
@@ -2124,6 +2125,29 @@ python scripts/demo_app.py --no_vlm   # 不載入 VLM 分頁，啟動更快
 | P1–P6 | PAD 測試集 | BCC、BCC、SCC、ACK、SEK、NEV | 82、79、85、69、81、44 | 每類隨機抽樣（rng 1，優先 65 歲以上；NEV 測試集無高齡），未事先確認預測；P4 照片上有筆跡圈 |
 
 挑選方式：讀 `outputs/v2_cc/A_s{1..5}/test_predictions.csv` 平均機率，依情境篩選（如「真實惡性、argmax 判良性、決策判惡性」），每組以固定亂數種子抽樣。demo 預設開啟溫度校正，展示前應實際確認 H1、H2 的效果。
+
+**更新（2026-12-02）：VLM 分頁加入 B2 與理由核對表**
+- 五個版本可勾選比較（預設：SFT 固定模板 vs. B2＋GRPO）：SFT 固定模板、＋GRPO binary、＋GRPO clinical、B2 SFT 推理、B2＋GRPO。
+- **顯存問題與做法**：原本把 `sft_cc` 合併進基底模型，B2 的 SFT 起點不同（`sft_reason2`），另載一份模型需再約 7.5 GB。改為基底不合併、五個版本都是可切換的 LoRA；「SFT＋GRPO」以 `scripts/combine_lora.py` 接成單一 LoRA：A 沿 rank 疊起、B 沿 rank 並排（rank 16＋16 = 32，alpha 64，縮放仍為 2），ΔW 與兩組相加相同（隨機一層最大誤差 1.2e-10）。輸出 `checkpoints/vlm_combined/{binary,clinical,reason2_grpo}`（各約 240 MB，F32）。
+- 與舊做法（先合併 SFT 再合併 GRPO，bf16）只差捨入誤差；`python scripts/combine_lora.py --check` 在 35 張測試影像上比較兩種做法的回答（2026-12-02）：
+
+| 版本 | 答案相同 | 全文相同 |
+|---|---|---|
+| ＋GRPO binary | 0.91 | 0.91 |
+| ＋GRPO clinical | 0.97 | 0.97 |
+| B2＋GRPO | 0.86 | 0.57 |
+
+  **不是完全相同。** 數學上兩種做法等價，差異來自數值：舊做法把 LoRA 合併進 bf16 權重兩次（每次都捨入），新做法保留 LoRA 分開計算；VLM 在候選答案機率接近時，微小數值差就會翻轉 greedy 解碼結果（與 13 節「同一張影像兩次回答不同」同一現象）。B2 的回答較長（約 60 個 token），一旦某個字不同，後面全部跟著變，所以全文相同率較低，但多數只是特徵片語或類別不同。
+  **影響：** 報告中的 VLM 數字以 `eval_vlm.py`（合併做法）為準；展示介面約有 3–14% 的影像答案會與評估時不同。展示 VLM 時以「說明路線 2 的能力與限制」為目的，不以單張結果下結論；判讀以 CNN 為準。這也再次顯示 VLM 判斷在邊界情況的不穩定。
+- **理由核對表**（B2 兩個版本）：用 `abcd_text.parse_levels` 解析 VLM 說的 5 項等級，與 `abcd_features.analyze_image`＋`abcd_text.describe` 算出的等級逐項比對（✓／✗），並註明測試集平均約 0.70、只比套句型高 2–4 個百分點；分割失敗時顯示無法核對。
+- 本機測試：H1（黑色素瘤）的 ABCD 為「顏色變異偏高、其餘一般」；以一段模擬回答測試核對表，5 項中 4 項一致，顯示正確。
+
+**介面測試（2026-12-02，H1，SFT 固定模板 vs. B2＋GRPO）：**
+- 兩個版本都正常產生回答：SFT 固定模板 → 良性角化（模板句）；B2＋GRPO → 「markedly asymmetric with an irregular border … high color variation, with blue-gray or black areas … relatively large」→ BCC（真實為 mel）。
+- 理由核對表 5 項中 0 項一致（VLM 全說偏高，影像處理全為一般）——H1 的分割只涵蓋部分病灶（10.16b），ABCD 本身也偏低；此例正好示範 VLM 理由不可靠。
+- **問題 1（介面第四次）**：核對表文字在深色主題下幾乎看不見（`<td>` 被主題 CSS 覆蓋）→ 每個儲存格以 `!important` 指定深色字與白底。
+- **問題 2（影響數值）**：介面算出 H1 的顏色變異度 6.20（一般），但報告與 explain.py 為 6.54（偏高，門檻 6.53）。原因：Gradio 的影像元件預設以 **WebP（有損壓縮）** 在前後端之間傳遞影像，顏色被改變。在本機重現：原圖 6.536、WebP 品質 80 為 6.29、品質 90 為 6.34、PNG 為 6.536。**修正**：影像分析與 VLM 分頁的輸入影像元件改為 `format="png"`（無損）。此問題也會影響「影像分析」分頁先前的 CNN 機率與 ABCD 數值（只影響介面，不影響任何實驗與報告數字，報告範例來自 explain.py 直接讀檔）。
+- **修正後重測（2026-12-02）**：核對表在深色主題下清楚可讀；H1 顏色變異度顯示 6.54（偏高），與報告一致；B2＋GRPO 的回答與修正前相同，核對結果變為 5 項中 1 項一致（只有顏色變異）。
 
 ## 14. 與參考公開程式的比較（2026-11-24）
 
@@ -2327,3 +2351,11 @@ python scripts/demo_app.py --no_vlm   # 不載入 VLM 分頁，啟動更快
 | 2026-12-01 | `docs/高齡皮膚癌輔助篩檢_期末報告.docx` | 更新（44 頁）：6.13 新增平衡相符率表與修正後解讀（SFT 理由比套句型基準高 8 個百分點、GRPO 抹掉影像資訊）；摘要、7.5、限制同步修正；B2 結果待補 |
 | 2026-12-01 | `docs/EXPERIMENT_LOG.md` | 更新：10.18 B2 結果與討論；第 16 節目標三 |
 | 2026-12-01 | `docs/高齡皮膚癌輔助篩檢_期末報告.docx` | 更新（44 頁）：4.12 加入 B2 方法；6.13 新增「改進版（B2）結果」比較表與 3 點發現；摘要、7.5、限制同步更新 |
+| 2026-12-02 | `scripts/combine_lora.py` | 新增：把 SFT LoRA 與 GRPO LoRA 接成單一 LoRA（numpy，F32）；`--check` 比較與合併做法的回答 |
+| 2026-12-02 | `scripts/demo_app.py` | VLM 分頁：基底不合併、五個 LoRA 可切換（加入 B2 兩版）、可複選比較、B2 理由核對表；說明文字更新 |
+| 2026-12-02 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節 VLM 分頁加入 B2 |
+| 2026-12-02 | `docs/高齡皮膚癌輔助篩檢_期末報告.docx` | 更新（44 頁）：附錄 C 的 VLM 分頁說明（五個版本、理由核對表）；附錄 A 新增 run_reason2.sh、combine_lora.py（共 30 支、約 5,300 行） |
+| 2026-12-02 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節 combine_lora --check 結果（答案相同 0.86–0.97）與解讀 |
+| 2026-12-02 | `scripts/demo_app.py` | 輸入影像元件改為 PNG 無損傳遞（修正 WebP 造成 ABCD 數值改變）；理由核對表深色主題下的文字顏色 |
+| 2026-12-02 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節介面測試（H1）、WebP 問題；11.3 新增一列 |
+| 2026-12-02 | `docs/EXPERIMENT_LOG.md` | 更新：第 13 節修正後重測結果 |

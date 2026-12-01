@@ -6,8 +6,11 @@
      argmax vs. 期望代價決策（漏判懲罰可調）→ 三分類建議卡 → 文字判斷理由（explain.py：模型判斷、ABCD、
      Grad-CAM 病灶內比例、決策說明、一致性提醒）→ Grad-CAM 熱圖 → 病灶輪廓與 ABCD 表 → 期望獎勵表
      影像類型：皮膚鏡（HAM10000 模型）／手機照片（PAD-UFES-20 調適模型）
-  ② VLM 推理（路線 2）：Qwen2.5-VL-3B SFT／SFT＋GRPO binary／SFT＋GRPO clinical，顯示 <think> 與 <answer>；
-     第一次使用時才載入（約 7–8 GB 顯存）
+  ② VLM 推理（路線 2）：Qwen2.5-VL-3B 五個版本——SFT 固定模板、＋GRPO binary、＋GRPO clinical、
+     B2 SFT 推理、B2＋GRPO（§10.18），可勾選比較；顯示 <think> 與 <answer>；B2 另附「理由核對表」
+     （VLM 說的 5 項 ABCD 等級 vs. 影像處理算出的等級）。第一次使用時才載入（約 8–9 GB 顯存）。
+     基底模型不合併，五個版本都是可切換的 LoRA；「SFT＋GRPO」由 combine_lora.py 接成單一 LoRA
+     （checkpoints/vlm_combined/，數學上等同先合併 SFT 再加 GRPO）
   ③ 漏判懲罰與操作點：讀 outputs/penalty_sweep 的實驗結果，互動查看各懲罰值的漏判／過度轉診
   ④ 實驗結果圖表：docs/figures 的所有圖
   ⑤ 關於：方法摘要與免責聲明
@@ -35,6 +38,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cv2  # noqa: E402
 import explain as ex  # noqa: E402
+import abcd_text as T  # noqa: E402
 import preprocess as pp  # noqa: E402
 from pad_finetune import PAD6, matrix6  # noqa: E402
 from penalty_sweep import matrix as matrix7  # noqa: E402
@@ -202,9 +206,15 @@ def load_vlm():
     proc = AutoProcessor.from_pretrained(base)
     model = AutoModelForImageTextToText.from_pretrained(base, dtype=torch.bfloat16, device_map="cuda",
                                                         attn_implementation="sdpa")
-    model = PeftModel.from_pretrained(model, str(ROOT / "checkpoints/vlm/sft_cc")).merge_and_unload()
-    model = PeftModel.from_pretrained(model, str(ROOT / "checkpoints/grpo/r2_binary"), adapter_name="binary")
-    model.load_adapter(str(ROOT / "checkpoints/grpo/r2_clinical"), adapter_name="clinical")
+    comb = ROOT / "checkpoints/vlm_combined"
+    if not all((comb / n / "adapter_model.safetensors").exists() for n in ["binary", "clinical", "reason2_grpo"]):
+        import combine_lora
+        for n, (a, b) in combine_lora.PAIRS.items():
+            combine_lora.combine(a, b, comb / n)
+    model = PeftModel.from_pretrained(model, str(ROOT / "checkpoints/vlm/sft_cc"), adapter_name="sft")
+    for name, path in [("binary", comb / "binary"), ("clinical", comb / "clinical"),
+                       ("reason2", ROOT / "checkpoints/vlm/sft_reason2"), ("reason2_grpo", comb / "reason2_grpo")]:
+        model.load_adapter(str(path), adapter_name=name)
     model.eval()
     VLM.update(model=model, proc=proc)
     return VLM
@@ -220,28 +230,60 @@ def vlm_once(img, variant):
     text = proc.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
     inputs = proc(text=[text], images=[pil], return_tensors="pt").to("cuda")
     with torch.no_grad():
-        if variant == "sft":
-            with model.disable_adapter():
-                out = model.generate(**inputs, max_new_tokens=200, do_sample=False)
-        else:
-            model.set_adapter(variant)
-            out = model.generate(**inputs, max_new_tokens=200, do_sample=False)
+        model.set_adapter(variant)
+        out = model.generate(**inputs, max_new_tokens=200, do_sample=False)
     resp = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
     letter, strict = parse(resp)
     dx = DX_ORDER[LETTERS.index(letter)] if letter else None
     return resp, dx, strict
 
 
-VLM_NAMES = {"sft": "SFT", "binary": "SFT＋GRPO（binary 獎勵）", "clinical": "SFT＋GRPO（clinical 臨床代價獎勵）"}
+VLM_NAMES = {"sft": "SFT（固定模板）", "binary": "SFT＋GRPO（binary 獎勵）",
+             "clinical": "SFT＋GRPO（clinical 臨床代價獎勵）",
+             "reason2": "B2：SFT 推理（描述 ABCD 特徵）", "reason2_grpo": "B2：SFT 推理＋GRPO（平衡理由獎勵）"}
+VLM_DEFAULT = [VLM_NAMES["sft"], VLM_NAMES["reason2_grpo"]]
+LV_ZH = {1: "偏高", 0: "一般", None: "未提到"}
 
 
-def vlm_run(img, choice, progress=gr.Progress()):
+def reason_check(resp, items):
+    """B2 理由核對表：VLM 說的等級 vs. 影像處理算出的等級（HTML）"""
+    said = T.parse_levels(resp)
+    rows, hit = [], 0
+    for o in items:
+        s, t = said[o["key"]], int(o["high"])
+        ok = s == t
+        hit += ok
+        mark = "✓" if ok else "✗"
+        col = "#2e7d32" if ok else "#c62828"
+        td = "style='color:#1f2328 !important;background:#ffffff !important;padding:2px 8px'"
+        rows.append(f"<tr><td {td}>{o['name']}</td><td {td}>{LV_ZH[s]}</td>"
+                    f"<td {td}>{LV_ZH[t]}：{html.escape(str(o['value']))}</td>"
+                    f"<td style='color:{col} !important;background:#ffffff !important;font-weight:700;padding:2px 8px'>{mark}</td></tr>")
+    th = ("style='text-align:left;padding:2px 8px;border-bottom:1px solid #d0d7de;"
+          "color:#1f2328 !important;background:#f6f8fa !important'")
+    return (f"<table style='margin-top:6px;font-size:0.9em;color:#1f2328 !important;border-collapse:collapse'>"
+            f"<tr><th {th}>特徵</th><th {th}>VLM 說</th><th {th}>影像處理算出</th><th {th}>一致</th></tr>"
+            + "".join(rows) + f"</table><div style='font-size:0.85em;color:#5b6168 !important;margin-top:4px'>"
+            f"理由核對：5 項中 {hit} 項一致。測試集平均約 0.70（偏高、一般各占一半），只比依類別套句型高 2–4 個百分點（§10.18）；"
+            f"影像處理特徵本身也有分割誤差，手機照片不可靠。</div>")
+
+
+def vlm_run(img, choices, progress=gr.Progress()):
     if img is None:
         raise gr.Error("請先上傳影像或選擇範例")
+    if not choices:
+        raise gr.Error("請至少勾選一個模型")
     progress(0, desc="載入 VLM（第一次約 30–60 秒）")
     load_vlm()
-    variants = ["sft", "binary", "clinical"] if choice == "三種一起比較" else \
-        [k for k, v in VLM_NAMES.items() if v == choice]
+    variants = [k for k, v in VLM_NAMES.items() if v in choices]
+    items = None
+    if any(v.startswith("reason2") for v in variants):
+        try:
+            _, _, feats = ex.af.analyze_image(limit_size(np.asarray(Image.fromarray(img).convert("RGB"))))
+            if feats.get("seg_ok") == 1:
+                items, _ = T.describe(feats, T.load_thresholds())
+        except Exception as e:  # noqa: BLE001
+            print("ABCD 計算失敗：", e)
     blocks = []
     for i, v in enumerate(variants):
         progress((i + 0.5) / len(variants), desc=f"推論：{VLM_NAMES[v]}")
@@ -252,7 +294,10 @@ def vlm_run(img, choice, progress=gr.Progress()):
         blocks.append(f"""<div style="border:1px solid #d0d7de;border-left:6px solid {color};border-radius:8px;padding:12px 16px;margin-bottom:10px;background:#ffffff;color:#1f2328">
 <div style="font-weight:700;color:#1f2328">{VLM_NAMES[v]}</div>
 <div style="margin:4px 0;color:{color};font-size:1.1em"><b style="color:{color}">{head}</b>　<span style="font-size:0.8em;color:#5b6168">格式{'正確' if strict else '不完整'}</span></div>
-<pre style="white-space:pre-wrap;background:#f6f8fa;color:#1f2328;padding:8px;border-radius:6px;margin:6px 0 0;font-size:0.95em">{html.escape(resp)}</pre></div>""")
+<pre style="white-space:pre-wrap;background:#f6f8fa;color:#1f2328;padding:8px;border-radius:6px;margin:6px 0 0;font-size:0.95em">{html.escape(resp)}</pre>"""
+                      + ((reason_check(resp, items) if items else
+                          "<div style='font-size:0.85em;color:#5b6168;margin-top:4px'>病灶分割失敗，無法核對理由。</div>")
+                         if v.startswith("reason2") else "") + "</div>")
     return "".join(blocks)
 
 
@@ -341,7 +386,7 @@ ABOUT = """
 - 色彩恆常化提升高齡子群 balanced accuracy（0.609 → 0.682）。
 - 把臨床代價寫進 GRPO 獎勵沒有穩定優於基準；GRPO 也讓模型過度自信（溫度 T ≈ 3.3）。
 - 皮膚鏡模型直接用在手機照片上表現大幅下降；以約 1,400 張手機照片訓練後三分類 balanced accuracy 約 0.77。
-- VLM（Qwen2.5-VL-3B）路線 balanced accuracy 約 0.42，推理文字為模板，僅供展示。
+- VLM（Qwen2.5-VL-3B）路線 balanced accuracy 約 0.39–0.46；原版推理文字為模板，B2 版會描述 ABCD 特徵，但只比依類別套句型略好（§10.18），僅供展示。
 
 **⚠️ 研究用途展示，非醫療診斷。任何皮膚異常請諮詢皮膚科醫師。**
 """
@@ -355,7 +400,7 @@ def build(no_vlm):
         with gr.Tab("① 影像分析"):
             with gr.Row():
                 with gr.Column(scale=1):
-                    img = gr.Image(label="上傳病灶影像", type="numpy", height=320)
+                    img = gr.Image(label="上傳病灶影像", type="numpy", height=320, format="png")
                     with gr.Row():
                         ex_dd = gr.Dropdown(choices=list(EX), value=None, label="或選擇測試集範例（未參與訓練）",
                                             scale=3)
@@ -404,16 +449,18 @@ def build(no_vlm):
 
         if not no_vlm:
             with gr.Tab("② VLM 推理（路線 2）"):
-                gr.Markdown("Qwen2.5-VL-3B：先 SFT，再以 GRPO 強化（binary／clinical 獎勵）。"
-                            "⚠️ VLM 的 balanced accuracy 約 0.42，`<think>` 內容是 SFT 模板句，**僅展示路線 2 的成果與限制，判讀請以 CNN 為準**。"
-                            "VLM 以皮膚鏡影像訓練，手機照片屬於域外。第一次使用需載入模型（約 7–8 GB 顯存）。")
+                gr.Markdown("Qwen2.5-VL-3B：先 SFT，再以 GRPO 強化。前三個版本的 `<think>` 是模板句（不描述影像）；"
+                            "**B2** 版本學會描述 5 項 ABCD 特徵，並附「理由核對表」與影像處理算出的特徵逐項對照（§10.18）。"
+                            "⚠️ 所有 VLM 的 balanced accuracy 約 0.39–0.46，B2 的理由也只比依類別套句型略好，"
+                            "**僅展示路線 2 的成果與限制，判讀請以 CNN 為準**。VLM 以皮膚鏡影像訓練，手機照片屬於域外。"
+                            "第一次使用需載入模型（約 8–9 GB 顯存）。")
                 with gr.Row():
                     with gr.Column(scale=1):
-                        vimg = gr.Image(label="病灶影像", type="numpy", height=320)
+                        vimg = gr.Image(label="病灶影像", type="numpy", height=320, format="png")
                         vex = gr.Dropdown(choices=list(EX), value=None, label="或選擇範例")
                         vtruth = gr.Markdown()
-                        vchoice = gr.Radio(list(VLM_NAMES.values()) + ["三種一起比較"], value="三種一起比較",
-                                           label="模型")
+                        vchoice = gr.CheckboxGroup(list(VLM_NAMES.values()), value=VLM_DEFAULT,
+                                                   label="模型（可複選，每個約 5–10 秒）")
                         vbtn = gr.Button("🧠 產生回答", variant="primary")
                         copy = gr.Button("使用「影像分析」分頁的影像")
                     with gr.Column(scale=2):
