@@ -18,6 +18,9 @@ GRPO 訓練（自行實作，LoRA）：Qwen2.5-VL-3B 皮膚鏡 7 類診斷
              理由正確度 = <think> 中 5 項 ABCD 特徵的描述等級與該影像實際算出的等級相符的比例（0～1，
              沒提到的項目算錯）；特徵等級來自 data/reason/reason_targets.csv（make_reason_data.py）
              無法解析答案時，診斷項給該真實類別的最低分
+             --reason_score balanced（B2，§10.18）：每項特徵依訓練集偏高比例 p 加權——實際偏高且說對得 0.5/p，
+             實際一般且說對得 0.5/(1−p)，5 項平均；一律說「一般」或亂猜的期望值都是 0.5，完全說對的期望值為 1
+--save_best：每次驗證另存 step_N 權重，主資料夾只保留驗證集 balanced accuracy 最高者（記錄於 best.json）
 
 用法（在專案根目錄 eldersimg/ 執行）：
     python scripts/train_grpo.py --reward binary   --steps 200 --name pilot_binary
@@ -47,16 +50,21 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMAT_W, CLASS_W = 0.5, 1.0
 LORA_TARGET = r"^(?!.*visual).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
 CC = {"on": False}
-REASON = {"w": 1.0, "R": None}  # barata_reason 用：理由權重、Barata 矩陣（main() 中設定）
+REASON = {"w": 1.0, "R": None, "mode": "acc", "p_high": None}  # barata_reason 用：理由權重、Barata 矩陣（main() 中設定）
 LV_PREFIX = "lv_"
 
 
-def reason_score(text, lv):
-    """lv：{key: 0/1} 實際等級 → (相符比例, 提到的項目數)"""
+def reason_score(text, lv, mode="acc"):
+    """lv：{key: 0/1} 實際等級 → (分數, 提到的項目數)
+    mode="acc"：相符比例；mode="balanced"：依偏高比例加權（見檔頭說明）"""
     import abcd_text as T
     said = T.parse_levels(text)
-    hit = sum(1 for k in T.REASON_KEYS if said[k] is not None and said[k] == lv[k])
     mentioned = sum(1 for k in T.REASON_KEYS if said[k] is not None)
+    if mode == "balanced":
+        ph = REASON["p_high"]
+        sc = [(0.5 / (ph[k] if lv[k] == 1 else 1 - ph[k])) if said[k] == lv[k] else 0.0 for k in T.REASON_KEYS]
+        return sum(sc) / len(T.REASON_KEYS), mentioned
+    hit = sum(1 for k in T.REASON_KEYS if said[k] is not None and said[k] == lv[k])
     return hit / len(T.REASON_KEYS), mentioned  # --cc 時在 main() 中設為 True：影像先做 Shades of Gray 色彩恆常化
 
 
@@ -69,7 +77,7 @@ def reward_fn(text, dx, mode, lv=None):
         diag = R[i].min() if pred is None else R[i, DX_ORDER.index(pred)]
         r = (FORMAT_W if strict else 0.0) + float(diag) / 5.0
         if lv is not None:
-            r += REASON["w"] * reason_score(text, lv)[0]
+            r += REASON["w"] * reason_score(text, lv, REASON["mode"])[0]
         return float(r), pred, strict
     r = (FORMAT_W if strict else 0.0) + (CLASS_W if pred == dx else 0.0)
     if mode == "clinical":
@@ -197,11 +205,13 @@ def main():
     ap.add_argument("--reason_w", type=float, default=1.0, help="barata_reason：理由正確度的權重")
     ap.add_argument("--reason_csv", default="data/reason/reason_targets.csv")
     ap.add_argument("--reason_eval_csv", default="data/reason/reason_levels_eval.csv")
+    ap.add_argument("--reason_score", choices=["acc", "balanced"], default="acc")
+    ap.add_argument("--save_best", action="store_true", help="主資料夾只保留驗證集 balanced accuracy 最高的權重")
     args = ap.parse_args()
     CC["on"] = args.cc
     if args.reward == "barata_reason":
         from barata_table import barata
-        REASON["R"], REASON["w"] = barata(), args.reason_w
+        REASON["R"], REASON["w"], REASON["mode"] = barata(), args.reason_w, args.reason_score
     name = args.name or f"{args.reward}_{args.steps}"
 
     random.seed(args.seed)
@@ -225,6 +235,8 @@ def main():
         import abcd_text as T
         lv_cols = [LV_PREFIX + k for k in T.REASON_KEYS]
         lv = pd.read_csv(ROOT / args.reason_csv)[["image_id"] + lv_cols]
+        REASON["p_high"] = {c[len(LV_PREFIX):]: float(lv[c].mean()) for c in lv_cols}
+        print("理由計分：", args.reason_score, "；訓練集偏高比例", {k: round(v, 3) for k, v in REASON["p_high"].items()})
         n0 = len(train)
         train = train.merge(lv, on="image_id", how="inner")
         print(f"有 ABCD 特徵等級的訓練影像：{len(train)}/{n0}，理由權重 {args.reason_w}")
@@ -276,6 +288,7 @@ def main():
               + f"預測 {ev['pred_distribution']}")
         return ev
 
+    best = {"step": None, "balanced_accuracy": -1.0}
     run_eval(0)
     t0 = time.time()
     for step in range(1, args.steps + 1):
@@ -297,7 +310,7 @@ def main():
             row_lv = {c[len(LV_PREFIX):]: int(row[c]) for c in lv_cols} if lv_cols else None
             res = [reward_fn(t, dx, args.reward, row_lv) for t in texts]
             if row_lv is not None:
-                stats["reason"] += [reason_score(t, row_lv)[0] for t in texts]
+                stats["reason"] += [reason_score(t, row_lv, REASON["mode"])[0] for t in texts]
             r = torch.tensor([x[0] for x in res], device=device)
             stats["r"] += r.tolist()
             stats["fmt"] += [float(x[2]) for x in res]
@@ -356,9 +369,21 @@ def main():
                   f"{rec['sec']}s/步 | 累計 {(time.time() - t0) / 60:.1f} 分")
 
         if step % args.eval_every == 0 or step == args.steps:
-            run_eval(step)
-            model.save_pretrained(ckpt_dir)
+            ev = run_eval(step)
+            if args.save_best:
+                model.save_pretrained(ckpt_dir / f"step_{step}")
+                if ev["balanced_accuracy"] > best["balanced_accuracy"]:
+                    best = {"step": step, "balanced_accuracy": ev["balanced_accuracy"],
+                            "reason_acc": ev.get("reason_acc"),
+                            "malignant_sensitivity": ev["malignant_sensitivity"]}
+                    model.save_pretrained(ckpt_dir)
+                    (out_dir / "best.json").write_text(json.dumps(best, indent=2), encoding="utf-8")
+                    print(f"  ↑ 目前最佳（驗證 bal_acc {best['balanced_accuracy']:.3f}），已存到 {ckpt_dir}")
+            else:
+                model.save_pretrained(ckpt_dir)
 
+    if args.save_best:
+        print(f"最佳步數 {best['step']}（驗證 bal_acc {best['balanced_accuracy']:.3f}）")
     print(f"\n完成，共 {(time.time() - t0) / 60:.1f} 分鐘。紀錄：{out_dir}　LoRA 權重：{ckpt_dir}")
 
 

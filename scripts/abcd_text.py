@@ -77,9 +77,13 @@ def levels(items):
     return {o["key"]: int(o["high"]) for o in items}
 
 
-def reason_text(items, k, dx):
-    """產生 SFT 目標的 <think> 內容（英文）。特徵與診斷不一致時，用 Although… 的寫法，不硬湊理由。"""
+def reason_text(items, k, dx, style="full"):
+    """產生 SFT 目標的 <think> 內容（英文）。
+    style="full"（B）：描述 ＋ 依 k 值變化的結論句（特徵與診斷不一致時用 Although…）＋ 診斷
+    style="plain"（B2，§10.18）：只有描述 ＋ 診斷，結論句不隨 ABCD 改變，避免理由主導答案"""
     desc = english_description(items)
+    if style == "plain":
+        return f"{desc} Overall, the findings are most consistent with {DX_EN[dx]}."
     grp = DX_GROUP[dx]
     if grp == "malignant":
         mid = ("These features suggest a malignant lesion." if k >= SUSPICIOUS_K else

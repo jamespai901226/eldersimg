@@ -14,6 +14,7 @@ B ①：產生「每張影像各自的推理文字」（§10.17）
 
 用法（在專案根目錄 eldersimg/ 執行，不需要 GPU，約 5–10 分鐘）：
     python scripts/make_reason_data.py --workers 8
+    python scripts/make_reason_data.py --style plain   # B2：不加結論句 → reason_targets_plain.csv
 """
 import argparse
 import sys
@@ -56,7 +57,7 @@ def compute_train_features(workers):
     return allf
 
 
-def add_levels(feat, thr, with_text):
+def add_levels(feat, thr, with_text, style="full"):
     rows = []
     for _, r in feat.iterrows():
         if r.get("seg_ok", 0) != 1:
@@ -66,7 +67,7 @@ def add_levels(feat, thr, with_text):
         rec = {"image_id": r["image_id"], "split": r["split"], "dx": r["dx"], "elderly": int(r["elderly"]),
                **{f"lv_{key}": v for key, v in lv.items()}, "k": k}
         if with_text:
-            think = T.reason_text(items, k, r["dx"])
+            think = T.reason_text(items, k, r["dx"], style)
             rec["think"] = think
             rec["target"] = f"<think>{think}</think>\n<answer>{LETTERS[DX_ORDER.index(r['dx'])]}</answer>"
         rows.append(rec)
@@ -100,22 +101,24 @@ def summary(tr, ev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--style", choices=["full", "plain"], default="full")
     args = ap.parse_args()
+    suf = "" if args.style == "full" else f"_{args.style}"
     OUT_DATA.mkdir(parents=True, exist_ok=True)
     OUT_SUM.mkdir(parents=True, exist_ok=True)
     thr = T.load_thresholds()
 
     feat = compute_train_features(args.workers)
-    tr = add_levels(feat, thr, with_text=True)
-    tr.to_csv(OUT_DATA / "reason_targets.csv", index=False)
-    print(f"推理文字：{len(tr)} 張（分割失敗略過 {len(feat) - len(tr)} 張）→ {OUT_DATA / 'reason_targets.csv'}")
+    tr = add_levels(feat, thr, with_text=True, style=args.style)
+    tr.to_csv(OUT_DATA / f"reason_targets{suf}.csv", index=False)
+    print(f"推理文字：{len(tr)} 張（分割失敗略過 {len(feat) - len(tr)} 張）→ {OUT_DATA / f'reason_targets{suf}.csv'}")
 
     ev = add_levels(pd.read_csv(FEAT_EVAL), thr, with_text=False)
     ev.to_csv(OUT_DATA / "reason_levels_eval.csv", index=False)
     print(f"val＋test 特徵等級：{len(ev)} 張 → {OUT_DATA / 'reason_levels_eval.csv'}")
 
     text = summary(tr, ev)
-    (OUT_SUM / "data_summary.md").write_text(text, encoding="utf-8")
+    (OUT_SUM / f"data_summary{suf}.md").write_text(text, encoding="utf-8")
     print("\n" + text)
 
 
