@@ -13,6 +13,8 @@
 方法：與 bootstrap_ci.py 相同。每次重抽樣兩種前處理用同一組影像（配對），5 個種子的差異取平均；
      B = 2000，95% CI 取 2.5／97.5 百分位，雙尾 p 值。
 多重比較：主要結果（argmax）的每個指標，對所有「比較 × 子集」做 Holm 校正，報告校正後 p 值。
+架構比較（2026-12-11，§17.3）：若 outputs/v2_cc_effb0/A_s*/ 存在，另做「EfficientNet-B0 − MobileNetV2」
+  （兩者皆色彩恆常化），獨立成一個 Holm 家族，不影響前處理比較的校正後 p 值。
 輸出 outputs/stats/prep_bootstrap.md、prep_bootstrap.json
 
 用法（在專案根目錄 eldersimg/ 執行）：
@@ -35,6 +37,8 @@ G7 = np.array([GROUPS.index(GROUP_OF[d]) for d in DX_ORDER])
 PREP = {"none": ("v2", "無"), "cc": ("v2_cc", "色彩恆常化"), "hair": ("v2_hair", "去毛髮"),
         "both": ("v2_both", "色彩恆常化＋去毛髮")}
 HAM_PAIRS = [("cc", "none"), ("hair", "none"), ("both", "none"), ("both", "cc")]
+ARCH = {"effb0": ("v2_cc_effb0", "EfficientNet-B0")}
+ARCH_PAIRS = [("effb0", "cc")]
 HAM_METRICS = [("bal_acc", "Balanced acc（7 類）"), ("miss", "漏判成良性"), ("over", "良性判惡性")]
 PAD_METRICS = [("bal3", "Balanced acc（三分類）"), ("miss", "漏判成良性"), ("over", "良性判惡性")]
 
@@ -95,13 +99,21 @@ def main():
     args = ap.parse_args()
     out_dir = ROOT / "outputs" / "stats"
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows = []  # (資料集, 規則, 子集, n, 比較, 指標 key, 指標名稱, 結果 dict)
+    rows = []  # (資料集, 規則, 子集, n, 比較, 指標 key, 指標名稱, 結果 dict, 家族)
 
     # ---- HAM10000 ----
-    preds = {r: {m: [load_preds(PREP[k][0], m, s) for s in args.seeds] for m in ["A", "dec"]} for r, k in
-             [(k, k) for k in PREP]}
+    preds = {k: {m: [load_preds(PREP[k][0], m, s) for s in args.seeds] for m in ["A", "dec"]} for k in PREP}
+    names = {k: v[1] for k, v in PREP.items()}
+    arch_ok = []
+    for k, (prefix, name) in ARCH.items():
+        if all((ROOT / "outputs" / prefix / f"A_s{s}" / "test_predictions.csv").exists() for s in args.seeds):
+            preds[k] = {m: [load_preds(prefix, m, s) for s in args.seeds] for m in ["A", "dec"]}
+            names[k] = name
+            arch_ok.append(k)
+    if arch_ok:
+        names["cc"] = "MobileNetV2"
     ids0, y, eld = preds["none"]["A"][0][0], preds["none"]["A"][0][1], preds["none"]["A"][0][2] == 1
-    for k in PREP:
+    for k in preds:
         for m in ["A", "dec"]:
             for t in preds[k][m]:
                 assert (t[0] == ids0).all(), f"{k} {m} 影像順序不一致"
@@ -111,11 +123,16 @@ def main():
             rng = np.random.default_rng(args.rng)
             idx = pop[rng.integers(0, len(pop), (args.B, len(pop)))]
             full = pop[None, :]
-            for a, b in HAM_PAIRS:
+            pairs = [(a, b, "prep") for a, b in HAM_PAIRS] + [(a, b, "arch") for a, b in ARCH_PAIRS if a in arch_ok]
+            for a, b, famname in pairs:
                 res = compare(lambda p, ix: stats(y, p, ix), [t[3] for t in preds[a][m]],
                               [t[3] for t in preds[b][m]], idx, full, HAM_METRICS)
+                if famname == "prep":
+                    comp = f"{PREP[a][1]} − {PREP[b][1]}"
+                else:
+                    comp = f"{names[a]} − {names[b]}（皆色彩恆常化）"
                 for key, name in HAM_METRICS:
-                    rows.append(("HAM10000", rule, part, len(pop), f"{PREP[a][1]} − {PREP[b][1]}", key, name, res[key]))
+                    rows.append(("HAM10000", rule, part, len(pop), comp, key, name, res[key], famname))
 
     # ---- PAD-UFES-20（argmax）----
     pad = pd.read_csv(ROOT / "outputs" / "pad_ufes" / "pad_predictions_argmax.csv")
@@ -134,13 +151,13 @@ def main():
         full = pop[None, :]
         res = compare(lambda p, ix: pad_stats(g, p, ix), pa, pb, idx, full, PAD_METRICS)
         for key, name in PAD_METRICS:
-            rows.append(("PAD-UFES-20", "argmax", part, len(pop), "色彩恆常化 − 無", key, name, res[key]))
+            rows.append(("PAD-UFES-20", "argmax", part, len(pop), "色彩恆常化 − 無", key, name, res[key], "prep"))
 
     # ---- Holm 校正：主要結果（argmax），每個指標各自一個家族 ----
     fam = {}
     for i, r in enumerate(rows):
         if r[1] == "argmax":
-            fam.setdefault(r[5] if r[5] != "bal3" else "bal_acc", []).append(i)
+            fam.setdefault((r[8], r[5] if r[5] != "bal3" else "bal_acc"), []).append(i)
     for key, ids in fam.items():
         adj = holm([rows[i][7]["p"] for i in ids])
         for i, a in zip(ids, adj):
@@ -153,12 +170,15 @@ def main():
           "* = 95% 信賴區間不含 0；Holm p = 主要結果（argmax）每個指標對所有比較 × 子集做 Holm 校正後的 p 值；"
           f"p 值解析度為 1/B（{1 / args.B:.4f}）。信賴區間只反映測試影像抽樣的不確定性，種子間的訓練變異已透過取平均納入點估計。\n"]
     js = []
-    for ds, rule in [("HAM10000", "argmax"), ("PAD-UFES-20", "argmax"), ("HAM10000", "期望代價決策")]:
-        sub = [r for r in rows if r[0] == ds and r[1] == rule]
+    sections = [("HAM10000", "argmax", "prep"), ("PAD-UFES-20", "argmax", "prep"), ("HAM10000", "期望代價決策", "prep"),
+                ("HAM10000", "argmax", "arch"), ("HAM10000", "期望代價決策", "arch")]
+    for ds, rule, famname in sections:
+        sub = [r for r in rows if r[0] == ds and r[1] == rule and r[8] == famname]
         if not sub:
             continue
         metrics = PAD_METRICS if ds == "PAD-UFES-20" else HAM_METRICS
-        md += [f"## {ds}｜{rule}{'（主要結果）' if rule == 'argmax' else '（補充）'}\n"]
+        title = "前處理" if famname == "prep" else "架構比較（§17.3；獨立的 Holm 家族）"
+        md += [f"## {title}｜{ds}｜{rule}{'（主要結果）' if rule == 'argmax' else '（補充）'}\n"]
         for part in ["整體", "65 歲以上"]:
             ps = [r for r in sub if r[2] == part]
             md += [f"### {part}（n = {ps[0][3]}）\n",
@@ -173,7 +193,8 @@ def main():
                 md.append(f"| {comp} | " + " | ".join(cells) + " |")
             md.append("")
     for r in rows:
-        js.append({"dataset": r[0], "rule": r[1], "subset": r[2], "n": r[3], "comparison": r[4], "metric": r[5], **r[7]})
+        js.append({"family": r[8], "dataset": r[0], "rule": r[1], "subset": r[2], "n": r[3], "comparison": r[4],
+                   "metric": r[5], **r[7]})
     text = "\n".join(md)
     (out_dir / "prep_bootstrap.md").write_text(text, encoding="utf-8")
     (out_dir / "prep_bootstrap.json").write_text(json.dumps(js, indent=2, ensure_ascii=False), encoding="utf-8")

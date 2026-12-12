@@ -8,9 +8,14 @@ Baseline A：MobileNetV2 監督式分類（HAM10000，7 類）
 - 測試集輸出：7 類敏感度、balanced accuracy、macro-F1、惡性敏感度、
   惡性漏判成良性比例、平均臨床獎勵、混淆矩陣；另外輸出 65 歲以上子群結果
 
+- --arch（2026-12-11，§17.3）：mobilenet_v2（預設，原行為不變）或 efficientnet_b0（較新架構對照）；
+  metrics.json 另記參數量與單張推論時間
+
 用法（在專案根目錄 eldersimg/ 執行）：
     python scripts/train_cnn.py
     python scripts/train_cnn.py --epochs 30 --bs 64 --lr 3e-4
+    python scripts/train_cnn.py --arch efficientnet_b0 --train_csv train_sl.csv --cache_tag cc --seed 1 \
+        --out outputs/v2_cc_effb0/A_s1 --ckpt v2_cc_effb0_A_s1.pt
 """
 import argparse
 import json
@@ -135,6 +140,20 @@ def compute_metrics(y_true, y_pred):
 
 
 @torch.no_grad()
+def make_model(arch, pretrained=True):
+    """建立 7 類分類模型；mobilenet_v2 與原本完全相同"""
+    if arch == "mobilenet_v2":
+        m = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.IMAGENET1K_V2 if pretrained else None)
+        m.classifier[1] = nn.Linear(m.last_channel, len(DX_ORDER))
+    elif arch == "efficientnet_b0":
+        m = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.IMAGENET1K_V1 if pretrained else None)
+        m.classifier[1] = nn.Linear(m.classifier[1].in_features, len(DX_ORDER))
+    else:
+        raise ValueError(arch)
+    return m
+
+
+@torch.no_grad()  # 2026-12-11：原本沒有關閉梯度，驗證時計算圖累積；EfficientNet-B0 因此顯存不足（數值不受影響）
 def predict(model, loader, device):
     model.eval()
     probs, ys = [], []
@@ -177,6 +196,7 @@ def main():
     ap.add_argument("--train_csv", default="train.csv", help="data/splits/ 底下的訓練檔名")
     ap.add_argument("--ckpt", default="baseline_a_best.pt", help="checkpoints/ 底下的權重檔名")
     ap.add_argument("--cache_tag", default="", help="前處理快取：空白=原始、cc、hair、both")
+    ap.add_argument("--arch", default="mobilenet_v2", choices=["mobilenet_v2", "efficientnet_b0"])
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -210,9 +230,10 @@ def main():
     class_w = torch.tensor(counts.sum() / (len(DX_ORDER) * counts), dtype=torch.float32)
     print("類別權重：", dict(zip(DX_ORDER, class_w.round(decimals=2).tolist())))
 
-    model = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.IMAGENET1K_V2)
-    model.classifier[1] = nn.Linear(model.last_channel, len(DX_ORDER))
+    model = make_model(args.arch)
     model.to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"架構 {args.arch}，參數量 {n_params / 1e6:.2f} M")
 
     criterion = nn.CrossEntropyLoss(weight=class_w.to(device))
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -248,7 +269,11 @@ def main():
 
     # ---- 測試 ----
     model.load_state_dict(torch.load(ckpt_path, map_location=device))
+    torch.cuda.synchronize()
+    t_inf = time.time()
     probs, ys = predict(model, loaders["test"], device)
+    torch.cuda.synchronize()
+    ms_per_img = (time.time() - t_inf) * 1000 / len(ys)
     preds = probs.argmax(1)
     test_df = dfs["test"].copy()
     test_df["pred"] = [DX_ORDER[p] for p in preds]
@@ -261,6 +286,9 @@ def main():
         "config": vars(args),
         "class_weights": dict(zip(DX_ORDER, class_w.tolist())),
         "best_val_balanced_accuracy": best,
+        "arch": args.arch,
+        "params": int(n_params),
+        "test_ms_per_image": round(ms_per_img, 3),
         "train_minutes": round((time.time() - t0) / 60, 1),
         "test": compute_metrics(ys, preds),
         "test_elderly_65plus": compute_metrics(ys[eld], preds[eld]),
