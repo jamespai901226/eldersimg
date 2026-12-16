@@ -123,3 +123,6 @@ checkpoints/
 *.safetensors
 *.pt
 *.pth
+
+# Word º»¶s¿…
+~$*
