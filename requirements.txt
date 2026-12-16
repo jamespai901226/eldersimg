@@ -1,0 +1,16 @@
+# PyTorch 請另外依 CUDA 版本安裝（本專題：2.11.0+cu128）
+#   uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+transformers==5.23.0
+trl==1.18.1
+peft==0.21.3
+accelerate
+datasets
+qwen-vl-utils
+gradio==6.32.0
+numpy
+pandas
+scikit-learn
+matplotlib
+tqdm
+pillow
+opencv-python-headless
